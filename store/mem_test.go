@@ -84,6 +84,53 @@ func mustNewStore(t *testing.T) *MemStore {
 	return s
 }
 
+func TestEnqueueValidationAndConflict(t *testing.T) {
+	ctx := context.Background()
+	s := mustNewStore(t)
+
+	// A2: empty ID or empty Kind returns ErrInvalidJob.
+	if err := s.Enqueue(ctx, newDummyJob(withID(""))); !errors.Is(err, sched.ErrInvalidJob) {
+		t.Fatalf("Enqueue(empty ID) error = %v, want %v", err, sched.ErrInvalidJob)
+	}
+	if err := s.Enqueue(ctx, newDummyJob(withID("valid-id"), withKind(""))); !errors.Is(err, sched.ErrInvalidJob) {
+		t.Fatalf("Enqueue(empty Kind) error = %v, want %v", err, sched.ErrInvalidJob)
+	}
+
+	// A3: MaxAttempts < 1 returns ErrInvalidJob.
+	badAttempts := newDummyJob(withID("bad-attempts"))
+	badAttempts.MaxAttempts = 0
+	if err := s.Enqueue(ctx, badAttempts); !errors.Is(err, sched.ErrInvalidJob) {
+		t.Fatalf("Enqueue(MaxAttempts=0) error = %v, want %v", err, sched.ErrInvalidJob)
+	}
+
+	// A1: duplicate ID returns ErrConflict and leaves original stored job unchanged.
+	orig := newDummyJob(
+		withID("dup-job"),
+		withKind("email.send"),
+		withPayload([]byte(`{"step":1}`)),
+	)
+	if err := s.Enqueue(ctx, orig); err != nil {
+		t.Fatalf("initial Enqueue() error = %v", err)
+	}
+
+	mutatedCopy := newDummyJob(
+		withID("dup-job"),
+		withKind("email.other"),
+		withPayload([]byte(`{"step":999}`)),
+	)
+	if err := s.Enqueue(ctx, mutatedCopy); !errors.Is(err, sched.ErrConflict) {
+		t.Fatalf("duplicate Enqueue() error = %v, want %v", err, sched.ErrConflict)
+	}
+
+	got, err := s.Get(ctx, "dup-job")
+	if err != nil {
+		t.Fatalf("Get(dup-job) error = %v", err)
+	}
+	if !reflect.DeepEqual(got, orig) {
+		t.Fatalf("stored job after conflict = %+v, want original %+v", got, orig)
+	}
+}
+
 func TestEnqueueAndGetJob(t *testing.T) {
 	ctx := context.Background()
 	s := mustNewStore(t)
