@@ -62,7 +62,7 @@ type Engine struct {
 func NewEngine(s Store, cfg Config) *Engine {
 	return &Engine{
 		store:    s,
-		cfg:      cfg,
+		cfg:      cfg.withDefaults(),
 		handlers: make(map[string]Handler),
 	}
 }
