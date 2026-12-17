@@ -26,11 +26,13 @@ func cloneJob(j sched.Job) sched.Job {
 type MemStore struct {
 	mu   sync.RWMutex
 	jobs map[string]sched.Job
+	now  func() time.Time
 }
 
 func NewMemStore() (*MemStore, error) {
 	return &MemStore{
 		jobs: make(map[string]sched.Job),
+		now:  time.Now,
 	}, nil
 }
 
@@ -86,14 +88,16 @@ func (s *MemStore) Get(ctx context.Context, id string) (sched.Job, error) {
 
 func (s *MemStore) ClaimDue(
 	ctx context.Context,
-	now time.Time,
 	owner string,
-	leaseUntil time.Time,
+	lease time.Duration,
 	limit int,
 ) ([]sched.Job, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+
+	now := s.now()
+	leaseUntil := now.Add(lease)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -124,6 +128,20 @@ func (s *MemStore) ClaimDue(
 	claimed := make([]sched.Job, 0, len(candidates))
 	for _, c := range candidates {
 		j := s.jobs[c.ID]
+
+		// The store owns Attempt counting: a job runs at most MaxAttempts
+		// times. Once the claim budget is exhausted — even after a worker
+		// crash — dead-letter it here instead of handing it out again.
+		if j.Attempt >= j.MaxAttempts {
+			j.State = sched.StateDead
+			j.LeaseOwner = ""
+			j.LeaseUntil = time.Time{}
+			j.UpdatedAt = now
+			s.jobs[j.ID] = j
+			continue
+		}
+
+		j.Attempt++
 		j.State = sched.StateRunning
 		j.LeaseOwner = owner
 		j.LeaseUntil = leaseUntil
@@ -139,7 +157,6 @@ func (s *MemStore) Complete(
 	ctx context.Context,
 	id string,
 	owner string,
-	completedAt time.Time,
 ) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -160,7 +177,7 @@ func (s *MemStore) Complete(
 	j.State = sched.StateCompleted
 	j.LeaseOwner = ""
 	j.LeaseUntil = time.Time{}
-	j.UpdatedAt = completedAt
+	j.UpdatedAt = s.now()
 	s.jobs[id] = j
 	return nil
 }
@@ -170,9 +187,7 @@ func (s *MemStore) Reschedule(
 	id string,
 	owner string,
 	nextRunAt time.Time,
-	attempt int,
 	lastErr string,
-	updatedAt time.Time,
 ) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -191,11 +206,10 @@ func (s *MemStore) Reschedule(
 
 	j.State = sched.StateRetry
 	j.RunAt = nextRunAt
-	j.Attempt = attempt
 	j.LastError = lastErr
 	j.LeaseOwner = ""
 	j.LeaseUntil = time.Time{}
-	j.UpdatedAt = updatedAt
+	j.UpdatedAt = s.now()
 	s.jobs[id] = j
 	return nil
 }
@@ -205,7 +219,6 @@ func (s *MemStore) RenewLease(
 	id string,
 	owner string,
 	leaseUntil time.Time,
-	updatedAt time.Time,
 ) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -223,7 +236,7 @@ func (s *MemStore) RenewLease(
 	}
 
 	j.LeaseUntil = leaseUntil
-	j.UpdatedAt = updatedAt
+	j.UpdatedAt = s.now()
 	s.jobs[id] = j
 	return nil
 }
@@ -232,9 +245,7 @@ func (s *MemStore) Dead(
 	ctx context.Context,
 	id string,
 	owner string,
-	attempt int,
 	lastErr string,
-	failedAt time.Time,
 ) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -252,11 +263,10 @@ func (s *MemStore) Dead(
 	}
 
 	j.State = sched.StateDead
-	j.Attempt = attempt
 	j.LastError = lastErr
 	j.LeaseOwner = ""
 	j.LeaseUntil = time.Time{}
-	j.UpdatedAt = failedAt
+	j.UpdatedAt = s.now()
 	s.jobs[id] = j
 	return nil
 }
