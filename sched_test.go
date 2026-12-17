@@ -1,6 +1,7 @@
 package sched
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -16,5 +17,26 @@ func TestEvery(t *testing.T) {
 	want := start.Add(time.Hour)
 	if !next.Equal(want) {
 		t.Fatalf("got %v, want %v", next, want)
+	}
+}
+
+func TestEveryNonPositivePanics(t *testing.T) {
+	for _, d := range []time.Duration{0, -1} {
+		func() {
+			defer func() {
+				r := recover()
+				if r == nil {
+					t.Fatalf("Every(%v) did not panic", d)
+				}
+				msg, ok := r.(string)
+				if !ok {
+					t.Fatalf("Every(%v) panic value = %v, want a string", d, r)
+				}
+				if !strings.Contains(msg, "d > 0") {
+					t.Fatalf("Every(%v) panic message %q does not name the d > 0 constraint", d, msg)
+				}
+			}()
+			Every(d)
+		}()
 	}
 }

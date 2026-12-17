@@ -153,6 +153,23 @@ func (s *MemStore) ClaimDue(
 	return claimed, nil
 }
 
+// claimedJob returns the job with the given ID and verifies that it is
+// currently claimed by owner. It returns sched.ErrNotFound when the job
+// does not exist and sched.ErrNotClaimed when it is not running or is
+// leased to a different owner.
+//
+// The caller must hold s.mu.
+func (s *MemStore) claimedJob(id, owner string) (sched.Job, error) {
+	j, ok := s.jobs[id]
+	if !ok {
+		return sched.Job{}, sched.ErrNotFound
+	}
+	if j.State != sched.StateRunning || j.LeaseOwner != owner {
+		return sched.Job{}, sched.ErrNotClaimed
+	}
+	return j, nil
+}
+
 func (s *MemStore) Complete(
 	ctx context.Context,
 	id string,
@@ -165,16 +182,13 @@ func (s *MemStore) Complete(
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	j, ok := s.jobs[id]
-	if !ok {
-		return sched.ErrNotFound
-	}
-
-	if j.State != sched.StateRunning || j.LeaseOwner != owner {
-		return sched.ErrNotClaimed
+	j, err := s.claimedJob(id, owner)
+	if err != nil {
+		return err
 	}
 
 	j.State = sched.StateCompleted
+	j.LastError = ""
 	j.LeaseOwner = ""
 	j.LeaseUntil = time.Time{}
 	j.UpdatedAt = s.now()
@@ -196,12 +210,9 @@ func (s *MemStore) Reschedule(
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	j, ok := s.jobs[id]
-	if !ok {
-		return sched.ErrNotFound
-	}
-	if j.State != sched.StateRunning || j.LeaseOwner != owner {
-		return sched.ErrNotClaimed
+	j, err := s.claimedJob(id, owner)
+	if err != nil {
+		return err
 	}
 
 	j.State = sched.StateRetry
@@ -227,12 +238,9 @@ func (s *MemStore) RenewLease(
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	j, ok := s.jobs[id]
-	if !ok {
-		return sched.ErrNotFound
-	}
-	if j.State != sched.StateRunning || j.LeaseOwner != owner {
-		return sched.ErrNotClaimed
+	j, err := s.claimedJob(id, owner)
+	if err != nil {
+		return err
 	}
 
 	j.LeaseUntil = leaseUntil
@@ -254,12 +262,9 @@ func (s *MemStore) Dead(
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	j, ok := s.jobs[id]
-	if !ok {
-		return sched.ErrNotFound
-	}
-	if j.State != sched.StateRunning || j.LeaseOwner != owner {
-		return sched.ErrNotClaimed
+	j, err := s.claimedJob(id, owner)
+	if err != nil {
+		return err
 	}
 
 	j.State = sched.StateDead

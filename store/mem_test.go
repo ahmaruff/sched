@@ -66,14 +66,6 @@ func withState(st sched.State) jobOption {
 	return func(j *sched.Job) { j.State = st }
 }
 
-// func withLease(owner string, until time.Time) jobOption {
-// 	return func(j *sched.Job) {
-// 		j.State = sched.StateRunning
-// 		j.LeaseOwner = owner
-// 		j.LeaseUntil = until
-// 	}
-// }
-
 // deadSpyStore wraps MemStore and records explicit Dead() calls, so tests can
 // prove a dead-letter transition was store-initiated (via ClaimDue) rather
 // than caller-driven.
@@ -485,6 +477,48 @@ func TestRenewLeaseRescheduleAndDead(t *testing.T) {
 	}
 	if afterDead, err := s.ClaimDue(ctx, "w1", 10*time.Second, 10); err != nil || len(afterDead) != 0 {
 		t.Fatalf("ClaimDue() after Dead = (%d, %v), want (0, nil)", len(afterDead), err)
+	}
+}
+
+func TestCompleteClearsLastError(t *testing.T) {
+	ctx := context.Background()
+	s := mustNewStore(t)
+
+	t0 := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+	current := t0
+	s.now = func() time.Time { return current }
+
+	j := newDummyJob(withID("recover-job"), withRunAt(t0))
+	if err := s.Enqueue(ctx, j); err != nil {
+		t.Fatalf("Enqueue() error: %v", err)
+	}
+
+	// First claim fails and is rescheduled with an error message.
+	if _, err := s.ClaimDue(ctx, "w1", 10*time.Second, 1); err != nil {
+		t.Fatalf("ClaimDue() first error: %v", err)
+	}
+	if err := s.Reschedule(ctx, "recover-job", "w1", t0, "temporary failure"); err != nil {
+		t.Fatalf("Reschedule() error: %v", err)
+	}
+
+	// Retry succeeds: re-claim and complete.
+	claimed, err := s.ClaimDue(ctx, "w1", 10*time.Second, 1)
+	if err != nil || len(claimed) != 1 {
+		t.Fatalf("ClaimDue() retry = (%d, %v), want (1, nil)", len(claimed), err)
+	}
+	if err := s.Complete(ctx, "recover-job", "w1"); err != nil {
+		t.Fatalf("Complete() error: %v", err)
+	}
+
+	got, err := s.Get(ctx, "recover-job")
+	if err != nil {
+		t.Fatalf("Get() error: %v", err)
+	}
+	if got.State != sched.StateCompleted {
+		t.Fatalf("State = %s, want %s", got.State, sched.StateCompleted)
+	}
+	if got.LastError != "" {
+		t.Fatalf("LastError = %q, want empty on a completed job", got.LastError)
 	}
 }
 

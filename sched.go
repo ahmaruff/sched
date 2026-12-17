@@ -16,10 +16,11 @@ func (s intervalSchedule) Next(after time.Time) (time.Time, bool) {
 	return after.Add(s.every), true
 }
 
-// Every returns a Schedule that runs at fixed intervals of d.
+// Every returns a Schedule that runs at fixed intervals of d. It panics
+// if d <= 0 (like time.Tick).
 func Every(d time.Duration) Schedule {
 	if d <= 0 {
-		d = time.Second
+		panic("sched: Every: duration must satisfy d > 0")
 	}
 
 	return intervalSchedule{every: d}
