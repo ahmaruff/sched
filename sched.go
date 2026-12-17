@@ -5,8 +5,7 @@ import "time"
 // Schedule computes the next run time after a given timestamp.
 // the bool return indicates whether another run exists
 //
-// EXPERIMENTAL: not yet consumed by the Engine; will be wired into
-// recurring jobs.
+// See example-schedule for the current usage pattern.
 type Schedule interface {
 	Next(after time.Time) (time.Time, bool)
 }
@@ -20,12 +19,12 @@ func (s intervalSchedule) Next(after time.Time) (time.Time, bool) {
 }
 
 // Every returns a Schedule that runs at fixed intervals of d.
+// It panics if d <= 0 (like time.Tick).
 //
-// EXPERIMENTAL: not yet consumed by the Engine; will be wired into
-// recurring jobs.
+// See example-schedule for the current usage pattern.
 func Every(d time.Duration) Schedule {
 	if d <= 0 {
-		d = time.Second
+		panic("sched: Every: d must satisfy d > 0")
 	}
 
 	return intervalSchedule{every: d}

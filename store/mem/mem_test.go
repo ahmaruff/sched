@@ -66,14 +66,6 @@ func withState(st sched.State) jobOption {
 	return func(j *sched.Job) { j.State = st }
 }
 
-// func withLease(owner string, until time.Time) jobOption {
-// 	return func(j *sched.Job) {
-// 		j.State = sched.StateRunning
-// 		j.LeaseOwner = owner
-// 		j.LeaseUntil = until
-// 	}
-// }
-
 // deadSpyStore wraps Store and records explicit Dead() calls, so tests can
 // prove a dead-letter transition was store-initiated (via ClaimDue) rather
 // than caller-driven.
