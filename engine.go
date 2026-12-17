@@ -2,6 +2,7 @@ package sched
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -48,10 +49,6 @@ func (c *Config) withDefaults() Config {
 	return cfg
 }
 
-// Engine drives jobs through a Store. It has no clock of its own: every
-// timestamp it computes (RunAt/CreatedAt on EnqueueIn, retry backoff in
-// executeJob) is read from the Store's time authority via Store.Now, so
-// engine arithmetic and store judgment cannot disagree.
 type Engine struct {
 	store    Store
 	cfg      Config
@@ -141,33 +138,68 @@ func (e *Engine) tick(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		e.executeJob(ctx, job)
+
+		if err := e.executeJob(ctx, job); err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
-func (e *Engine) executeJob(ctx context.Context, job Job) {
+func (e *Engine) executeJob(ctx context.Context, job Job) error {
 	e.mu.RLock()
 	fn, ok := e.handlers[job.Kind]
 	e.mu.RUnlock()
 
 	now := e.store.Now()
-	nextAttempt := job.Attempt + 1
 
 	if !ok {
-		_ = e.store.Dead(ctx, job.ID, e.cfg.Owner, fmt.Sprintf("no handler registered for kind %q", job.Kind))
-		return
+		lastErr := fmt.Sprintf("no handler registered for kind %q", job.Kind)
+		return storeOutcome(e.store.Dead(ctx, job.ID, e.cfg.Owner, lastErr))
 	}
 
-	if err := fn(ctx, job); err != nil {
-		if nextAttempt >= job.MaxAttempts {
-			_ = e.store.Dead(ctx, job.ID, e.cfg.Owner, err.Error())
-			return
+	err, panicked := e.runHandler(ctx, fn, job)
+
+	// A recovered panic is a bug in the handler, not a transient failure:
+	// retrying the same crashing code cannot help, so dead-letter at once.
+	if panicked {
+		return storeOutcome(e.store.Dead(ctx, job.ID, e.cfg.Owner, err.Error()))
+	}
+
+	if err != nil {
+		// The store counted the current run in job.Attempt, so the job
+		// has had exactly MaxAttempts runs once Attempt reaches it.
+		if job.Attempt >= job.MaxAttempts {
+			return storeOutcome(e.store.Dead(ctx, job.ID, e.cfg.Owner, err.Error()))
 		}
-		nextRunAt := now.Add(e.cfg.RetryBackoff * time.Duration(nextAttempt))
-		_ = e.store.Reschedule(ctx, job.ID, e.cfg.Owner, nextRunAt, err.Error())
-		return
+
+		nextRunAt := now.Add(e.cfg.RetryBackoff * time.Duration(job.Attempt))
+		return storeOutcome(e.store.Reschedule(ctx, job.ID, e.cfg.Owner, nextRunAt, err.Error()))
 	}
 
-	_ = e.store.Complete(ctx, job.ID, e.cfg.Owner)
+	return storeOutcome(e.store.Complete(ctx, job.ID, e.cfg.Owner))
+}
+
+// runHandler invokes fn, converting a handler panic into an error instead of
+// letting it unwind through tick into Run's caller.
+func (e *Engine) runHandler(ctx context.Context, fn Handler, job Job) (err error, panicked bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("panic: %v", r)
+			panicked = true
+		}
+	}()
+
+	return fn(ctx, job), false
+}
+
+// storeOutcome filters fencing errors. ErrNotClaimed means the lease expired
+// mid-run and another worker took the job over; with at-least-once delivery
+// that is expected and deliberately ignored. Any other store error is real
+// and must reach the caller.
+func storeOutcome(err error) error {
+	if errors.Is(err, ErrNotClaimed) {
+		return nil
+	}
+	return err
 }

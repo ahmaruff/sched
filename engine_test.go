@@ -3,6 +3,7 @@ package sched
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -16,10 +17,6 @@ type rescheduleCall struct {
 	lastErr   string
 }
 
-// fakeStore is a minimal Store whose only time source is a movable fake
-// clock. Claimability is judged with job.IsClaimable against that same fake
-// time — the production judgment — so the test pins that the engine's time
-// arithmetic and the store's time judgment read one clock.
 type fakeStore struct {
 	mu   sync.Mutex
 	t    time.Time
@@ -27,6 +24,14 @@ type fakeStore struct {
 
 	reschedules int
 	lastResched rescheduleCall
+
+	// rescheduleErr, when set, is returned by Reschedule before any
+	// mutation: a non-fencing store failure that must reach the caller.
+	rescheduleErr error
+	// rescheduleFenced, when set, makes Reschedule return ErrNotClaimed
+	// without mutating: our lease expired mid-run and another worker took
+	// over (fencing; the engine deliberately ignores it).
+	rescheduleFenced bool
 }
 
 func newFakeStore(start time.Time) *fakeStore {
@@ -146,6 +151,13 @@ func (s *fakeStore) Reschedule(
 ) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	if s.rescheduleErr != nil {
+		return s.rescheduleErr
+	}
+	if s.rescheduleFenced {
+		return ErrNotClaimed
+	}
 
 	j, ok := s.jobs[id]
 	if !ok {
@@ -305,14 +317,14 @@ func TestEngineAndStoreShareOneClock(t *testing.T) {
 	}
 
 	// The handler failed, so executeJob rescheduled: nextRunAt is computed
-	// from the store's clock. The claimed job's Attempt is 1, so nextAttempt
-	// is 2 and the existing backoff arithmetic multiplies by it.
-	wantNextRunAt := claimAt.Add(backoff * 2)
+	// from the store's clock. The claimed job's Attempt is 1, so the first
+	// retry waits exactly RetryBackoff (nextRunAt = storeNow + backoff*Attempt).
+	wantNextRunAt := claimAt.Add(backoff * 1)
 	if fs.reschedules != 1 {
 		t.Fatalf("store saw %d Reschedule calls, want 1", fs.reschedules)
 	}
 	if !fs.lastResched.nextRunAt.Equal(wantNextRunAt) {
-		t.Errorf("Reschedule nextRunAt = %v, want %v (storeNow + backoff*nextAttempt per shared clock)",
+		t.Errorf("Reschedule nextRunAt = %v, want %v (storeNow + backoff*Attempt per shared clock)",
 			fs.lastResched.nextRunAt, wantNextRunAt)
 	}
 	if fs.lastResched.owner != owner {
@@ -336,7 +348,7 @@ func TestEngineAndStoreShareOneClock(t *testing.T) {
 	// Advance to the retry's RunAt; tick 3: the handler succeeds and the
 	// job completes.
 	completeAt := wantNextRunAt
-	fs.Advance(backoff * 2)
+	fs.Advance(backoff)
 
 	if err := e.tick(ctx); err != nil {
 		t.Fatalf("third tick: %v", err)
@@ -392,7 +404,8 @@ func TestEngineExhaustsRetriesToDead(t *testing.T) {
 		t.Fatalf("EnqueueIn: %v", err)
 	}
 
-	// Attempt 1 (claimed with Attempt=1 -> nextAttempt=2 -> backoff*2)
+	// Attempt 1 (claimed with Attempt=1; 1 < 4 -> Reschedule, first retry
+	// waits backoff*1)
 	if err := e.tick(ctx); err != nil {
 		t.Fatalf("tick 1: %v", err)
 	}
@@ -404,8 +417,8 @@ func TestEngineExhaustsRetriesToDead(t *testing.T) {
 		t.Fatalf("after attempt 1: state=%s attempt=%d, want retry/1", got.State, got.Attempt)
 	}
 
-	// Attempt 2 (claimed with Attempt=2 -> nextAttempt=3 -> backoff*3)
-	fs.Advance(backoff * 2)
+	// Attempt 2 (claimed with Attempt=2; 2 < 4 -> Reschedule, waits backoff*2)
+	fs.Advance(backoff * 1)
 	if err := e.tick(ctx); err != nil {
 		t.Fatalf("tick 2: %v", err)
 	}
@@ -417,25 +430,38 @@ func TestEngineExhaustsRetriesToDead(t *testing.T) {
 		t.Fatalf("after attempt 2: state=%s attempt=%d, want retry/2", got.State, got.Attempt)
 	}
 
-	// Attempt 3 (claimed with Attempt=3 -> nextAttempt=4 >= MaxAttempts -> StateDead)
-	fs.Advance(backoff * 3)
+	// Attempt 3 (claimed with Attempt=3; 3 < 4 -> Reschedule, waits backoff*3)
+	fs.Advance(backoff * 2)
 	if err := e.tick(ctx); err != nil {
 		t.Fatalf("tick 3: %v", err)
 	}
-
-	if calls != maxAttempts-1 {
-		t.Fatalf("handler called %d times, want %d", calls, maxAttempts-1)
-	}
-
 	got, err = fs.Get(ctx, job.ID)
 	if err != nil {
 		t.Fatalf("Get after attempt 3: %v", err)
 	}
+	if got.State != StateRetry || got.Attempt != 3 {
+		t.Fatalf("after attempt 3: state=%s attempt=%d, want retry/3", got.State, got.Attempt)
+	}
+
+	// Attempt 4 (claimed with Attempt=4; 4 >= MaxAttempts -> StateDead)
+	fs.Advance(backoff * 3)
+	if err := e.tick(ctx); err != nil {
+		t.Fatalf("tick 4: %v", err)
+	}
+
+	if calls != maxAttempts {
+		t.Fatalf("handler called %d times, want %d", calls, maxAttempts)
+	}
+
+	got, err = fs.Get(ctx, job.ID)
+	if err != nil {
+		t.Fatalf("Get after attempt 4: %v", err)
+	}
 	if got.State != StateDead {
 		t.Errorf("final state = %s, want %s", got.State, StateDead)
 	}
-	if got.Attempt != maxAttempts-1 {
-		t.Errorf("final attempt = %d, want %d", got.Attempt, maxAttempts-1)
+	if got.Attempt != maxAttempts {
+		t.Errorf("final attempt = %d, want %d", got.Attempt, maxAttempts)
 	}
 	if got.LastError != "still failing" {
 		t.Errorf("final LastError = %q, want %q", got.LastError, "still failing")
@@ -449,8 +475,8 @@ func TestEngineExhaustsRetriesToDead(t *testing.T) {
 	if err := e.tick(ctx); err != nil {
 		t.Fatalf("tick after dead: %v", err)
 	}
-	if calls != maxAttempts-1 {
-		t.Errorf("handler called %d times after Dead, want %d", calls, maxAttempts-1)
+	if calls != maxAttempts {
+		t.Errorf("handler called %d times after Dead, want %d", calls, maxAttempts)
 	}
 }
 
@@ -525,5 +551,315 @@ func TestEngineRunStopsOnContextCancel(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("Run() did not return promptly after context cancellation")
+	}
+}
+
+// TestEngineDefaultsOnEmptyConfig pins A1: NewEngine applies withDefaults, so
+// a Config{} engine is runnable. The cancelled-ctx Run proves a zero
+// TickInterval never reaches time.NewTicker (which would panic), and the
+// failing handler proves executeJob used the defaulted RetryBackoff.
+func TestEngineDefaultsOnEmptyConfig(t *testing.T) {
+	base := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+
+	fs := newFakeStore(base)
+	e := NewEngine(fs, Config{})
+
+	// Defaults were applied and stored.
+	if e.cfg.TickInterval <= 0 {
+		t.Errorf("cfg.TickInterval = %v, want the defaulted %v", e.cfg.TickInterval, 200*time.Millisecond)
+	}
+	if e.cfg.RetryBackoff <= 0 {
+		t.Errorf("cfg.RetryBackoff = %v, want the defaulted %v", e.cfg.RetryBackoff, 5*time.Second)
+	}
+	if e.cfg.MaxAttempts <= 0 || e.cfg.BatchSize <= 0 || e.cfg.LeaseDuration <= 0 || e.cfg.Owner == "" {
+		t.Errorf("cfg not fully defaulted: %+v", e.cfg)
+	}
+
+	var calls int
+	e.Handle("dflt", func(_ context.Context, _ Job) error {
+		calls++
+		return errors.New("boom")
+	})
+
+	ctx := context.Background()
+	if _, err := e.EnqueueIn(ctx, "dflt", []byte("{}"), 0); err != nil {
+		t.Fatalf("EnqueueIn: %v", err)
+	}
+
+	if err := e.tick(ctx); err != nil {
+		t.Fatalf("tick: %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("handler called %d times, want 1", calls)
+	}
+	if fs.reschedules != 1 {
+		t.Fatalf("store saw %d Reschedule calls, want 1", fs.reschedules)
+	}
+	wantNextRunAt := base.Add(5 * time.Second) // defaulted RetryBackoff
+	if !fs.lastResched.nextRunAt.Equal(wantNextRunAt) {
+		t.Errorf("Reschedule nextRunAt = %v, want %v (storeNow + defaulted RetryBackoff)",
+			fs.lastResched.nextRunAt, wantNextRunAt)
+	}
+
+	// Run with an already-cancelled ctx must return ctx.Err() without
+	// panicking: the ticker is built from the defaulted TickInterval.
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := e.Run(cancelled); !errors.Is(err, context.Canceled) {
+		t.Errorf("Run(cancelled ctx) error = %v, want %v", err, context.Canceled)
+	}
+}
+
+// TestEngineRunsExactlyMaxAttempts pins A2: the store counts the current run
+// in job.Attempt, so the dead-letter decision is Attempt >= MaxAttempts. With
+// MaxAttempts=2 a failing job runs exactly 2 times and is Dead after; the
+// final run must not also be rescheduled.
+func TestEngineRunsExactlyMaxAttempts(t *testing.T) {
+	base := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+
+	const (
+		owner       = "test-engine"
+		backoff     = time.Minute
+		maxAttempts = 2
+	)
+
+	fs := newFakeStore(base)
+	e := NewEngine(fs, Config{
+		Owner:         owner,
+		LeaseDuration: time.Minute,
+		BatchSize:     10,
+		MaxAttempts:   maxAttempts,
+		RetryBackoff:  backoff,
+	})
+
+	var calls int
+	e.Handle("always.fails", func(_ context.Context, _ Job) error {
+		calls++
+		return errors.New("nope")
+	})
+
+	ctx := context.Background()
+	job, err := e.EnqueueIn(ctx, "always.fails", []byte("{}"), 0)
+	if err != nil {
+		t.Fatalf("EnqueueIn: %v", err)
+	}
+
+	// Run 1: claimed with Attempt=1; 1 < 2, so the job is rescheduled and
+	// the first retry waits exactly backoff*1.
+	if err := e.tick(ctx); err != nil {
+		t.Fatalf("tick 1: %v", err)
+	}
+	got, err := fs.Get(ctx, job.ID)
+	if err != nil {
+		t.Fatalf("Get after run 1: %v", err)
+	}
+	if got.State != StateRetry || got.Attempt != 1 {
+		t.Fatalf("after run 1: state=%s attempt=%d, want retry/1", got.State, got.Attempt)
+	}
+	if fs.reschedules != 1 {
+		t.Fatalf("store saw %d Reschedule calls after run 1, want 1", fs.reschedules)
+	}
+	if !fs.lastResched.nextRunAt.Equal(base.Add(backoff)) {
+		t.Errorf("Reschedule nextRunAt = %v, want %v (storeNow + backoff*1)", fs.lastResched.nextRunAt, base.Add(backoff))
+	}
+
+	// Run 2: claimed with Attempt=2; 2 >= 2 -> Dead. No second Reschedule.
+	fs.Advance(backoff)
+	if err := e.tick(ctx); err != nil {
+		t.Fatalf("tick 2: %v", err)
+	}
+
+	if calls != 2 {
+		t.Errorf("handler called %d times, want 2 (exactly MaxAttempts runs)", calls)
+	}
+	got, err = fs.Get(ctx, job.ID)
+	if err != nil {
+		t.Fatalf("Get after run 2: %v", err)
+	}
+	if got.State != StateDead {
+		t.Errorf("after run 2: state = %s, want %s", got.State, StateDead)
+	}
+	if got.Attempt != maxAttempts {
+		t.Errorf("after run 2: attempt = %d, want %d", got.Attempt, maxAttempts)
+	}
+	if got.LastError != "nope" {
+		t.Errorf("LastError = %q, want %q", got.LastError, "nope")
+	}
+	if fs.reschedules != 1 {
+		t.Errorf("store saw %d Reschedule calls after the final run, want 1 (no reschedule after Dead)", fs.reschedules)
+	}
+	if got.LeaseOwner != "" || !got.LeaseUntil.IsZero() {
+		t.Errorf("dead job lease = (%q, %v), want cleared lease", got.LeaseOwner, got.LeaseUntil)
+	}
+}
+
+// TestEngineRecoversHandlerPanic pins A4: a panicking handler cannot unwind
+// through tick. The panic is recovered, the job is dead-lettered with the
+// panic value as lastErr, and the rest of the batch still executes.
+func TestEngineRecoversHandlerPanic(t *testing.T) {
+	base := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+
+	fs := newFakeStore(base)
+	e := NewEngine(fs, Config{
+		Owner:         "test-engine",
+		LeaseDuration: time.Minute,
+		BatchSize:     10,
+		MaxAttempts:   3,
+		RetryBackoff:  time.Minute,
+	})
+
+	e.Handle("panics", func(_ context.Context, _ Job) error {
+		panic("kaboom")
+	})
+	e.Handle("normal", func(_ context.Context, _ Job) error {
+		return nil
+	})
+
+	ctx := context.Background()
+	panickedJob, err := e.EnqueueIn(ctx, "panics", []byte("{}"), 0)
+	if err != nil {
+		t.Fatalf("EnqueueIn (panicking kind): %v", err)
+	}
+	normalJob, err := e.EnqueueIn(ctx, "normal", []byte("{}"), 0)
+	if err != nil {
+		t.Fatalf("EnqueueIn (normal kind): %v", err)
+	}
+
+	// Both jobs are due at base and claimed in one batch; the panic in the
+	// first handler must not stop the second.
+	if err := e.tick(ctx); err != nil {
+		t.Fatalf("tick: %v", err)
+	}
+
+	got, err := fs.Get(ctx, panickedJob.ID)
+	if err != nil {
+		t.Fatalf("Get panicking job: %v", err)
+	}
+	if got.State != StateDead {
+		t.Errorf("panicking job state = %s, want %s", got.State, StateDead)
+	}
+	if !strings.Contains(got.LastError, "panic:") || !strings.Contains(got.LastError, "kaboom") {
+		t.Errorf("panicking job LastError = %q, want it to contain %q and %q", got.LastError, "panic:", "kaboom")
+	}
+	if got.LeaseOwner != "" || !got.LeaseUntil.IsZero() {
+		t.Errorf("dead job lease = (%q, %v), want cleared lease", got.LeaseOwner, got.LeaseUntil)
+	}
+
+	got, err = fs.Get(ctx, normalJob.ID)
+	if err != nil {
+		t.Fatalf("Get normal job: %v", err)
+	}
+	if got.State != StateCompleted {
+		t.Errorf("normal job state = %s, want %s (engine continued after the panic)", got.State, StateCompleted)
+	}
+}
+
+// TestEnginePropagatesStoreError pins A5 (non-fencing): a store error from
+// Reschedule that is NOT ErrNotClaimed must propagate out of tick.
+func TestEnginePropagatesStoreError(t *testing.T) {
+	base := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+
+	fs := newFakeStore(base)
+	e := NewEngine(fs, Config{
+		Owner:         "test-engine",
+		LeaseDuration: time.Minute,
+		BatchSize:     10,
+		MaxAttempts:   3,
+		RetryBackoff:  time.Minute,
+	})
+
+	var calls int
+	e.Handle("flaky", func(_ context.Context, _ Job) error {
+		calls++
+		return errors.New("boom")
+	})
+
+	ctx := context.Background()
+	job, err := e.EnqueueIn(ctx, "flaky", []byte("{}"), 0)
+	if err != nil {
+		t.Fatalf("EnqueueIn: %v", err)
+	}
+
+	storeErr := errors.New("disk on fire")
+	fs.rescheduleErr = storeErr
+
+	if err := e.tick(ctx); !errors.Is(err, storeErr) {
+		t.Fatalf("tick error = %v, want %v", err, storeErr)
+	}
+	if calls != 1 {
+		t.Errorf("handler called %d times, want 1", calls)
+	}
+
+	// Reschedule failed before mutating, so the job stays claimed.
+	got, err := fs.Get(ctx, job.ID)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if got.State != StateRunning {
+		t.Errorf("job state = %s, want %s (Reschedule failed, no transition applied)", got.State, StateRunning)
+	}
+}
+
+// TestEngineIgnoresFencingError pins A5 (fencing): ErrNotClaimed means the
+// lease expired mid-run and another worker took over (at-least-once), so the
+// engine deliberately ignores it: tick does not return it and the rest of the
+// batch still executes.
+func TestEngineIgnoresFencingError(t *testing.T) {
+	base := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+
+	fs := newFakeStore(base)
+	e := NewEngine(fs, Config{
+		Owner:         "test-engine",
+		LeaseDuration: time.Minute,
+		BatchSize:     10,
+		MaxAttempts:   3,
+		RetryBackoff:  time.Minute,
+	})
+
+	var failingCalls, normalCalls int
+	e.Handle("fenced", func(_ context.Context, _ Job) error {
+		failingCalls++
+		return errors.New("boom")
+	})
+	e.Handle("normal", func(_ context.Context, _ Job) error {
+		normalCalls++
+		return nil
+	})
+
+	ctx := context.Background()
+	fencedJob, err := e.EnqueueIn(ctx, "fenced", []byte("{}"), 0)
+	if err != nil {
+		t.Fatalf("EnqueueIn (fenced kind): %v", err)
+	}
+	normalJob, err := e.EnqueueIn(ctx, "normal", []byte("{}"), 0)
+	if err != nil {
+		t.Fatalf("EnqueueIn (normal kind): %v", err)
+	}
+
+	fs.rescheduleFenced = true
+
+	if err := e.tick(ctx); err != nil {
+		t.Fatalf("tick error = %v, want nil (ErrNotClaimed is deliberately ignored)", err)
+	}
+
+	if failingCalls != 1 || normalCalls != 1 {
+		t.Errorf("handler calls = (fenced %d, normal %d), want (1, 1)", failingCalls, normalCalls)
+	}
+
+	got, err := fs.Get(ctx, normalJob.ID)
+	if err != nil {
+		t.Fatalf("Get normal job: %v", err)
+	}
+	if got.State != StateCompleted {
+		t.Errorf("normal job state = %s, want %s (engine continued past the fencing error)", got.State, StateCompleted)
+	}
+
+	// The fenced Reschedule was a no-op: the job is untouched.
+	got, err = fs.Get(ctx, fencedJob.ID)
+	if err != nil {
+		t.Fatalf("Get fenced job: %v", err)
+	}
+	if got.State != StateRunning || got.LastError != "" {
+		t.Errorf("fenced job = (%s, lastErr %q), want untouched (running, empty lastErr)", got.State, got.LastError)
 	}
 }
