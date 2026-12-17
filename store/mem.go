@@ -37,8 +37,24 @@ func NewMemStore() (*MemStore, error) {
 var _ sched.Store = (*MemStore)(nil)
 
 func (s *MemStore) Enqueue(ctx context.Context, job sched.Job) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	if job.ID == "" || job.Kind == "" || job.MaxAttempts < 1 {
+		return sched.ErrInvalidJob
+	}
+
+	if job.Attempt > job.MaxAttempts {
+		return sched.ErrInvalidJob
+	}
+
+	if _, exists := s.jobs[job.ID]; exists {
+		return sched.ErrConflict
+	}
 
 	j := cloneJob(job)
 
@@ -52,6 +68,10 @@ func (s *MemStore) Enqueue(ctx context.Context, job sched.Job) error {
 }
 
 func (s *MemStore) Get(ctx context.Context, id string) (sched.Job, error) {
+	if err := ctx.Err(); err != nil {
+		return sched.Job{}, err
+	}
+
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
@@ -65,12 +85,16 @@ func (s *MemStore) Get(ctx context.Context, id string) (sched.Job, error) {
 }
 
 func (s *MemStore) ClaimDue(
-	_ context.Context,
+	ctx context.Context,
 	now time.Time,
 	owner string,
 	leaseUntil time.Time,
 	limit int,
 ) ([]sched.Job, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -112,11 +136,15 @@ func (s *MemStore) ClaimDue(
 }
 
 func (s *MemStore) Complete(
-	_ context.Context,
+	ctx context.Context,
 	id string,
 	owner string,
 	completedAt time.Time,
 ) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -138,7 +166,7 @@ func (s *MemStore) Complete(
 }
 
 func (s *MemStore) Reschedule(
-	_ context.Context,
+	ctx context.Context,
 	id string,
 	owner string,
 	nextRunAt time.Time,
@@ -146,6 +174,10 @@ func (s *MemStore) Reschedule(
 	lastErr string,
 	updatedAt time.Time,
 ) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -169,12 +201,16 @@ func (s *MemStore) Reschedule(
 }
 
 func (s *MemStore) RenewLease(
-	_ context.Context,
+	ctx context.Context,
 	id string,
 	owner string,
 	leaseUntil time.Time,
 	updatedAt time.Time,
 ) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -193,13 +229,17 @@ func (s *MemStore) RenewLease(
 }
 
 func (s *MemStore) Dead(
-	_ context.Context,
+	ctx context.Context,
 	id string,
 	owner string,
 	attempt int,
 	lastErr string,
 	failedAt time.Time,
 ) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 

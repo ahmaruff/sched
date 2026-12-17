@@ -9,6 +9,8 @@ import (
 var (
 	ErrNotFound   = errors.New("sched: job not found")
 	ErrNotClaimed = errors.New("sched: job not claimed or lease expired")
+	ErrConflict   = errors.New("sched: job already exists")
+	ErrInvalidJob = errors.New("sched: invalid job")
 )
 
 type State string
