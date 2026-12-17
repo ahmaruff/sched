@@ -29,14 +29,33 @@ type MemStore struct {
 	now  func() time.Time
 }
 
+// NewMemStore returns a MemStore that reads wall-clock time via time.Now.
 func NewMemStore() (*MemStore, error) {
+	return NewMemStoreWithClock(time.Now)
+}
+
+// NewMemStoreWithClock returns a MemStore that reads time from the given
+// clock function. The injected clock stays the single source of time inside
+// the store: it drives claimability checks and every LeaseUntil/UpdatedAt
+// stamp, and is the same time the store reports via Now. Use it to inject a
+// movable clock (e.g. in tests) so judgments and stamps can be driven
+// deterministically.
+func NewMemStoreWithClock(now func() time.Time) (*MemStore, error) {
+	if now == nil {
+		now = time.Now
+	}
+
 	return &MemStore{
 		jobs: make(map[string]sched.Job),
-		now:  time.Now,
+		now:  now,
 	}, nil
 }
 
 var _ sched.Store = (*MemStore)(nil)
+
+func (s *MemStore) Now() time.Time {
+	return s.now()
+}
 
 func (s *MemStore) Enqueue(ctx context.Context, job sched.Job) error {
 	if err := ctx.Err(); err != nil {

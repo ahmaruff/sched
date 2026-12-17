@@ -14,4 +14,5 @@ type Store interface {
 	RenewLease(ctx context.Context, id string, owner string, leaseUntil time.Time) error
 	Dead(ctx context.Context, id string, owner string, lastErr string) error
 	Close() error
+	Now() time.Time
 }
