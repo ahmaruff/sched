@@ -24,10 +24,7 @@ import (
 
 const tempFilePattern = ".tmp-*"
 
-// validIDRe is the ID whitelist for the file store. IDs become file names, so
-// anything outside this charset could escape the store directory via
-// filepath.Join (path traversal). "." and ".." are excluded automatically:
-// neither starts with an alphanumeric character.
+// validIDRe is the ID whitelist for the file store. IDs become file names,
 var validIDRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 
 func cloneJob(j sched.Job) sched.Job {
@@ -257,14 +254,6 @@ func (s *Store) Get(ctx context.Context, id string) (sched.Job, error) {
 	return cloneJob(j), nil
 }
 
-// ClaimDue claims up to limit claimable jobs for owner, granting each a lease
-// of the given duration. Jobs whose attempt budget is exhausted are
-// dead-lettered instead of being returned.
-//
-// On a write error mid-batch, jobs earlier in the batch are already persisted
-// as claimed (StateRunning with the lease taken) and will re-run after lease
-// expiry (at-least-once); a returned error means the batch result is
-// unreliable.
 func (s *Store) ClaimDue(
 	ctx context.Context,
 	owner string,
@@ -296,10 +285,7 @@ func (s *Store) ClaimDue(
 	}
 
 	sort.Slice(candidates, func(i, j int) bool {
-		if !candidates[i].RunAt.Equal(candidates[j].RunAt) {
-			return candidates[i].RunAt.Before(candidates[j].RunAt)
-		}
-		return candidates[i].ID < candidates[j].ID
+		return sched.LessDue(candidates[i], candidates[j])
 	})
 
 	if len(candidates) > limit {
@@ -310,26 +296,10 @@ func (s *Store) ClaimDue(
 	for _, c := range candidates {
 		j := s.jobs[c.ID]
 
-		if j.Attempt >= j.MaxAttempts {
-			prev := cloneJob(j)
-			j.State = sched.StateDead
-			j.LeaseOwner = ""
-			j.LeaseUntil = time.Time{}
-			j.UpdatedAt = now
-			if err := s.writeJobAtomic(j); err != nil {
-				s.jobs[j.ID] = prev
-				return nil, err
-			}
-			s.jobs[j.ID] = j
-			continue
-		}
-
+		// The claim/dead-letter-at-cap decision lives in sched.ApplyClaim;
+		// only the persistence (atomic write + rollback) stays here.
 		prev := cloneJob(j)
-		j.Attempt++
-		j.State = sched.StateRunning
-		j.LeaseOwner = owner
-		j.LeaseUntil = leaseUntil
-		j.UpdatedAt = now
+		j, okClaimed := sched.ApplyClaim(j, owner, leaseUntil, now)
 
 		if err := s.writeJobAtomic(j); err != nil {
 			s.jobs[j.ID] = prev
@@ -337,6 +307,11 @@ func (s *Store) ClaimDue(
 		}
 
 		s.jobs[j.ID] = j
+
+		if !okClaimed {
+			continue
+		}
+
 		claimed = append(claimed, cloneJob(j))
 	}
 
@@ -356,18 +331,12 @@ func (s *Store) Complete(ctx context.Context, id string, owner string) error {
 	}
 
 	j, ok := s.jobs[id]
-	if !ok {
-		return sched.ErrNotFound
-	}
-	if j.State != sched.StateRunning || j.LeaseOwner != owner {
-		return sched.ErrNotClaimed
+	if err := sched.CheckOwnership(j, ok, owner); err != nil {
+		return err
 	}
 
 	prev := cloneJob(j)
-	j.State = sched.StateCompleted
-	j.LeaseOwner = ""
-	j.LeaseUntil = time.Time{}
-	j.UpdatedAt = s.now()
+	j = sched.ApplyComplete(j, s.now())
 
 	if err := s.writeJobAtomic(j); err != nil {
 		s.jobs[id] = prev
@@ -397,20 +366,12 @@ func (s *Store) Reschedule(
 	}
 
 	j, ok := s.jobs[id]
-	if !ok {
-		return sched.ErrNotFound
-	}
-	if j.State != sched.StateRunning || j.LeaseOwner != owner {
-		return sched.ErrNotClaimed
+	if err := sched.CheckOwnership(j, ok, owner); err != nil {
+		return err
 	}
 
 	prev := cloneJob(j)
-	j.State = sched.StateRetry
-	j.RunAt = nextRunAt
-	j.LastError = lastErr
-	j.LeaseOwner = ""
-	j.LeaseUntil = time.Time{}
-	j.UpdatedAt = s.now()
+	j = sched.ApplyReschedule(j, nextRunAt, lastErr, s.now())
 
 	if err := s.writeJobAtomic(j); err != nil {
 		s.jobs[id] = prev
@@ -439,16 +400,12 @@ func (s *Store) RenewLease(
 	}
 
 	j, ok := s.jobs[id]
-	if !ok {
-		return sched.ErrNotFound
-	}
-	if j.State != sched.StateRunning || j.LeaseOwner != owner {
-		return sched.ErrNotClaimed
+	if err := sched.CheckOwnership(j, ok, owner); err != nil {
+		return err
 	}
 
 	prev := cloneJob(j)
-	j.LeaseUntil = leaseUntil
-	j.UpdatedAt = s.now()
+	j = sched.ApplyRenewLease(j, leaseUntil, s.now())
 
 	if err := s.writeJobAtomic(j); err != nil {
 		s.jobs[id] = prev
@@ -472,19 +429,12 @@ func (s *Store) Dead(ctx context.Context, id string, owner string, lastErr strin
 	}
 
 	j, ok := s.jobs[id]
-	if !ok {
-		return sched.ErrNotFound
-	}
-	if j.State != sched.StateRunning || j.LeaseOwner != owner {
-		return sched.ErrNotClaimed
+	if err := sched.CheckOwnership(j, ok, owner); err != nil {
+		return err
 	}
 
 	prev := cloneJob(j)
-	j.State = sched.StateDead
-	j.LastError = lastErr
-	j.LeaseOwner = ""
-	j.LeaseUntil = time.Time{}
-	j.UpdatedAt = s.now()
+	j = sched.ApplyDead(j, lastErr, s.now())
 
 	if err := s.writeJobAtomic(j); err != nil {
 		s.jobs[id] = prev

@@ -19,7 +19,6 @@ func cloneJob(j sched.Job) sched.Job {
 		j.Payload = cp
 	}
 
-	// Return the full Job struct (other fields are already copied by value).
 	return j
 }
 
@@ -133,11 +132,7 @@ func (s *MemStore) ClaimDue(
 	}
 
 	sort.Slice(candidates, func(i, j int) bool {
-		if !candidates[i].RunAt.Equal(candidates[j].RunAt) {
-			return candidates[i].RunAt.Before(candidates[j].RunAt)
-		}
-
-		return candidates[i].ID < candidates[j].ID
+		return sched.LessDue(candidates[i], candidates[j])
 	})
 
 	if len(candidates) > limit {
@@ -148,24 +143,13 @@ func (s *MemStore) ClaimDue(
 	for _, c := range candidates {
 		j := s.jobs[c.ID]
 
-		// The store owns Attempt counting: a job runs at most MaxAttempts
-		// times. Once the claim budget is exhausted — even after a worker
-		// crash — dead-letter it here instead of handing it out again.
-		if j.Attempt >= j.MaxAttempts {
-			j.State = sched.StateDead
-			j.LeaseOwner = ""
-			j.LeaseUntil = time.Time{}
-			j.UpdatedAt = now
-			s.jobs[j.ID] = j
+		j, okClaimed := sched.ApplyClaim(j, owner, leaseUntil, now)
+		s.jobs[j.ID] = j
+
+		if !okClaimed {
 			continue
 		}
 
-		j.Attempt++
-		j.State = sched.StateRunning
-		j.LeaseOwner = owner
-		j.LeaseUntil = leaseUntil
-		j.UpdatedAt = now
-		s.jobs[j.ID] = j
 		claimed = append(claimed, cloneJob(j))
 	}
 
@@ -185,19 +169,11 @@ func (s *MemStore) Complete(
 	defer s.mu.Unlock()
 
 	j, ok := s.jobs[id]
-	if !ok {
-		return sched.ErrNotFound
+	if err := sched.CheckOwnership(j, ok, owner); err != nil {
+		return err
 	}
 
-	if j.State != sched.StateRunning || j.LeaseOwner != owner {
-		return sched.ErrNotClaimed
-	}
-
-	j.State = sched.StateCompleted
-	j.LeaseOwner = ""
-	j.LeaseUntil = time.Time{}
-	j.UpdatedAt = s.now()
-	s.jobs[id] = j
+	s.jobs[id] = sched.ApplyComplete(j, s.now())
 	return nil
 }
 
@@ -216,20 +192,11 @@ func (s *MemStore) Reschedule(
 	defer s.mu.Unlock()
 
 	j, ok := s.jobs[id]
-	if !ok {
-		return sched.ErrNotFound
-	}
-	if j.State != sched.StateRunning || j.LeaseOwner != owner {
-		return sched.ErrNotClaimed
+	if err := sched.CheckOwnership(j, ok, owner); err != nil {
+		return err
 	}
 
-	j.State = sched.StateRetry
-	j.RunAt = nextRunAt
-	j.LastError = lastErr
-	j.LeaseOwner = ""
-	j.LeaseUntil = time.Time{}
-	j.UpdatedAt = s.now()
-	s.jobs[id] = j
+	s.jobs[id] = sched.ApplyReschedule(j, nextRunAt, lastErr, s.now())
 	return nil
 }
 
@@ -247,16 +214,11 @@ func (s *MemStore) RenewLease(
 	defer s.mu.Unlock()
 
 	j, ok := s.jobs[id]
-	if !ok {
-		return sched.ErrNotFound
-	}
-	if j.State != sched.StateRunning || j.LeaseOwner != owner {
-		return sched.ErrNotClaimed
+	if err := sched.CheckOwnership(j, ok, owner); err != nil {
+		return err
 	}
 
-	j.LeaseUntil = leaseUntil
-	j.UpdatedAt = s.now()
-	s.jobs[id] = j
+	s.jobs[id] = sched.ApplyRenewLease(j, leaseUntil, s.now())
 	return nil
 }
 
@@ -274,19 +236,11 @@ func (s *MemStore) Dead(
 	defer s.mu.Unlock()
 
 	j, ok := s.jobs[id]
-	if !ok {
-		return sched.ErrNotFound
-	}
-	if j.State != sched.StateRunning || j.LeaseOwner != owner {
-		return sched.ErrNotClaimed
+	if err := sched.CheckOwnership(j, ok, owner); err != nil {
+		return err
 	}
 
-	j.State = sched.StateDead
-	j.LastError = lastErr
-	j.LeaseOwner = ""
-	j.LeaseUntil = time.Time{}
-	j.UpdatedAt = s.now()
-	s.jobs[id] = j
+	s.jobs[id] = sched.ApplyDead(j, lastErr, s.now())
 	return nil
 }
 

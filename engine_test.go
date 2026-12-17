@@ -110,12 +110,15 @@ func (s *fakeStore) ClaimDue(
 			continue
 		}
 
-		j.Attempt++
-		j.State = StateRunning
-		j.LeaseOwner = owner
-		j.LeaseUntil = leaseUntil
-		j.UpdatedAt = now
+		// Production transitions: the fake exercises the same claim and
+		// dead-letter-at-cap logic the real stores get from sched.ApplyClaim.
+		j, okClaimed := ApplyClaim(j, owner, leaseUntil, now)
 		s.jobs[id] = j
+
+		if !okClaimed {
+			continue
+		}
+
 		claimed = append(claimed, s.cloneJob(j))
 	}
 
@@ -127,18 +130,11 @@ func (s *fakeStore) Complete(_ context.Context, id string, owner string) error {
 	defer s.mu.Unlock()
 
 	j, ok := s.jobs[id]
-	if !ok {
-		return ErrNotFound
-	}
-	if j.State != StateRunning || j.LeaseOwner != owner {
-		return ErrNotClaimed
+	if err := CheckOwnership(j, ok, owner); err != nil {
+		return err
 	}
 
-	j.State = StateCompleted
-	j.LeaseOwner = ""
-	j.LeaseUntil = time.Time{}
-	j.UpdatedAt = s.t
-	s.jobs[id] = j
+	s.jobs[id] = ApplyComplete(j, s.t)
 	return nil
 }
 
@@ -160,20 +156,11 @@ func (s *fakeStore) Reschedule(
 	}
 
 	j, ok := s.jobs[id]
-	if !ok {
-		return ErrNotFound
-	}
-	if j.State != StateRunning || j.LeaseOwner != owner {
-		return ErrNotClaimed
+	if err := CheckOwnership(j, ok, owner); err != nil {
+		return err
 	}
 
-	j.State = StateRetry
-	j.RunAt = nextRunAt
-	j.LastError = lastErr
-	j.LeaseOwner = ""
-	j.LeaseUntil = time.Time{}
-	j.UpdatedAt = s.t
-	s.jobs[id] = j
+	s.jobs[id] = ApplyReschedule(j, nextRunAt, lastErr, s.t)
 
 	s.reschedules++
 	s.lastResched = rescheduleCall{id: id, owner: owner, nextRunAt: nextRunAt, lastErr: lastErr}
@@ -190,16 +177,11 @@ func (s *fakeStore) RenewLease(
 	defer s.mu.Unlock()
 
 	j, ok := s.jobs[id]
-	if !ok {
-		return ErrNotFound
-	}
-	if j.State != StateRunning || j.LeaseOwner != owner {
-		return ErrNotClaimed
+	if err := CheckOwnership(j, ok, owner); err != nil {
+		return err
 	}
 
-	j.LeaseUntil = leaseUntil
-	j.UpdatedAt = s.t
-	s.jobs[id] = j
+	s.jobs[id] = ApplyRenewLease(j, leaseUntil, s.t)
 	return nil
 }
 
@@ -208,19 +190,11 @@ func (s *fakeStore) Dead(_ context.Context, id string, owner string, lastErr str
 	defer s.mu.Unlock()
 
 	j, ok := s.jobs[id]
-	if !ok {
-		return ErrNotFound
-	}
-	if j.State != StateRunning || j.LeaseOwner != owner {
-		return ErrNotClaimed
+	if err := CheckOwnership(j, ok, owner); err != nil {
+		return err
 	}
 
-	j.State = StateDead
-	j.LastError = lastErr
-	j.LeaseOwner = ""
-	j.LeaseUntil = time.Time{}
-	j.UpdatedAt = s.t
-	s.jobs[id] = j
+	s.jobs[id] = ApplyDead(j, lastErr, s.t)
 	return nil
 }
 
