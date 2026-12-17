@@ -360,3 +360,170 @@ func TestEngineAndStoreShareOneClock(t *testing.T) {
 		t.Errorf("after success: UpdatedAt = %v, want %v (fakeNow)", got.UpdatedAt, completeAt)
 	}
 }
+
+func TestEngineExhaustsRetriesToDead(t *testing.T) {
+	base := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+
+	const (
+		owner       = "test-engine"
+		lease       = time.Minute
+		backoff     = time.Minute
+		maxAttempts = 4
+	)
+
+	fs := newFakeStore(base)
+	e := NewEngine(fs, Config{
+		Owner:         owner,
+		LeaseDuration: lease,
+		BatchSize:     10,
+		MaxAttempts:   maxAttempts,
+		RetryBackoff:  backoff,
+	})
+
+	var calls int
+	e.Handle("flaky.job", func(_ context.Context, _ Job) error {
+		calls++
+		return errors.New("still failing")
+	})
+
+	ctx := context.Background()
+	job, err := e.EnqueueIn(ctx, "flaky.job", []byte("{}"), 0)
+	if err != nil {
+		t.Fatalf("EnqueueIn: %v", err)
+	}
+
+	// Attempt 1 (claimed with Attempt=1 -> nextAttempt=2 -> backoff*2)
+	if err := e.tick(ctx); err != nil {
+		t.Fatalf("tick 1: %v", err)
+	}
+	got, err := fs.Get(ctx, job.ID)
+	if err != nil {
+		t.Fatalf("Get after attempt 1: %v", err)
+	}
+	if got.State != StateRetry || got.Attempt != 1 {
+		t.Fatalf("after attempt 1: state=%s attempt=%d, want retry/1", got.State, got.Attempt)
+	}
+
+	// Attempt 2 (claimed with Attempt=2 -> nextAttempt=3 -> backoff*3)
+	fs.Advance(backoff * 2)
+	if err := e.tick(ctx); err != nil {
+		t.Fatalf("tick 2: %v", err)
+	}
+	got, err = fs.Get(ctx, job.ID)
+	if err != nil {
+		t.Fatalf("Get after attempt 2: %v", err)
+	}
+	if got.State != StateRetry || got.Attempt != 2 {
+		t.Fatalf("after attempt 2: state=%s attempt=%d, want retry/2", got.State, got.Attempt)
+	}
+
+	// Attempt 3 (claimed with Attempt=3 -> nextAttempt=4 >= MaxAttempts -> StateDead)
+	fs.Advance(backoff * 3)
+	if err := e.tick(ctx); err != nil {
+		t.Fatalf("tick 3: %v", err)
+	}
+
+	if calls != maxAttempts-1 {
+		t.Fatalf("handler called %d times, want %d", calls, maxAttempts-1)
+	}
+
+	got, err = fs.Get(ctx, job.ID)
+	if err != nil {
+		t.Fatalf("Get after attempt 3: %v", err)
+	}
+	if got.State != StateDead {
+		t.Errorf("final state = %s, want %s", got.State, StateDead)
+	}
+	if got.Attempt != maxAttempts-1 {
+		t.Errorf("final attempt = %d, want %d", got.Attempt, maxAttempts-1)
+	}
+	if got.LastError != "still failing" {
+		t.Errorf("final LastError = %q, want %q", got.LastError, "still failing")
+	}
+	if got.LeaseOwner != "" || !got.LeaseUntil.IsZero() {
+		t.Errorf("dead job lease = (%q, %v), want cleared lease", got.LeaseOwner, got.LeaseUntil)
+	}
+
+	// Advancing time further must not re-claim a dead job.
+	fs.Advance(24 * time.Hour)
+	if err := e.tick(ctx); err != nil {
+		t.Fatalf("tick after dead: %v", err)
+	}
+	if calls != maxAttempts-1 {
+		t.Errorf("handler called %d times after Dead, want %d", calls, maxAttempts-1)
+	}
+}
+
+func TestEngineUnregisteredKindMarksDead(t *testing.T) {
+	base := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+
+	fs := newFakeStore(base)
+	e := NewEngine(fs, Config{
+		Owner:         "test-engine",
+		LeaseDuration: time.Minute,
+		BatchSize:     10,
+		MaxAttempts:   3,
+		RetryBackoff:  time.Minute,
+	})
+
+	ctx := context.Background()
+	job, err := e.EnqueueIn(ctx, "unknown.kind", []byte("{}"), 0)
+	if err != nil {
+		t.Fatalf("EnqueueIn: %v", err)
+	}
+
+	if err := e.tick(ctx); err != nil {
+		t.Fatalf("tick: %v", err)
+	}
+
+	got, err := fs.Get(ctx, job.ID)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if got.State != StateDead {
+		t.Fatalf("state = %s, want %s", got.State, StateDead)
+	}
+	if got.Attempt != 1 {
+		t.Errorf("attempt = %d, want 1", got.Attempt)
+	}
+	if got.LastError == "" {
+		t.Errorf("LastError is empty, want missing-handler reason")
+	}
+	if got.LeaseOwner != "" || !got.LeaseUntil.IsZero() {
+		t.Errorf("dead job lease = (%q, %v), want cleared lease", got.LeaseOwner, got.LeaseUntil)
+	}
+}
+
+func TestEngineRunStopsOnContextCancel(t *testing.T) {
+	base := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+	fs := newFakeStore(base)
+
+	e := NewEngine(fs, Config{
+		Owner:         "test-engine",
+		TickInterval:  10 * time.Millisecond,
+		LeaseDuration: time.Minute,
+		BatchSize:     10,
+		MaxAttempts:   3,
+		RetryBackoff:  time.Minute,
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+
+	done := make(chan error, 1)
+	go func() {
+		done <- e.Run(ctx)
+	}()
+
+	// Let the initial tick and at least one ticker cycle run before canceling.
+	time.Sleep(25 * time.Millisecond)
+	cancel()
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run() error = %v, want %v", err, context.Canceled)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Run() did not return promptly after context cancellation")
+	}
+}
