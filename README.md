@@ -1,5 +1,9 @@
 # sched
 
+[![CI](https://github.com/ahmaruff/sched/actions/workflows/ci.yml/badge.svg)](https://github.com/ahmaruff/sched/actions/workflows/ci.yml)
+[![Go version](https://img.shields.io/badge/go-1.27%2B-00ADD8?logo=go&logoColor=white)](https://go.dev)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+
 A small durable job queue for Go. Jobs survive restarts through a `Store`, are
 claimed under leases, retried with backoff until they succeed, and dead-letter
 when they exhaust their attempts.
@@ -20,6 +24,19 @@ eng.EnqueueIn(ctx, "email.welcome", payload, time.Hour) // due later
 
 err = eng.Run(ctx) // claims and runs jobs until ctx is done
 ```
+
+## Install
+
+```sh
+go get github.com/ahmaruff/sched@latest
+```
+
+Zero external dependencies — UUIDv7 IDs come from the standard library.
+
+**Why sched, and not X?** sched is for the space between "a goroutine and a
+channel" and "a full queueing system": you want work to survive a restart, be
+retryable, and not silently vanish — without standing up Postgres, Redis, or
+a broker. One `Store` interface, two built-in drivers, ~500 lines of core.
 
 ## How it works
 
@@ -110,8 +127,9 @@ go run ./example-schedule
 
 ## Status
 
-Early stage, pre-1.0; the API is still moving. Marked `EXPERIMENTAL` in the
-godoc: `Schedule`/`Every` (not yet wired into the engine).
+Early stage, pre-1.0; the API is still moving — pin a version. Marked
+`EXPERIMENTAL` in the godoc: `Schedule`/`Every` (not yet wired into the
+engine).
 
 Known gaps, in rough order of payoff:
 
@@ -123,9 +141,8 @@ Known gaps, in rough order of payoff:
 
 ## Requirements
 
-Go 1.27 or later. No external dependencies — UUIDv7 IDs come from the
-standard library.
+- Go 1.27 or later (`uuid` comes from the standard library).
 
 ## License
 
-None yet. All rights reserved until a license is added.
+[MIT](LICENSE) © 2026 Ahmaruff
