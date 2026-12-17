@@ -1,0 +1,22 @@
+# Binaries
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+
+# Test artifacts
+*.test
+*.out
+coverage.*
+*.prof
+
+# Build output
+/bin/
+/dist/
+
+# Editor / OS
+.idea/
+.vscode/
+*.swp
+.DS_Store
