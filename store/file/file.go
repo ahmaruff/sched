@@ -5,6 +5,9 @@
 //
 // At open, files that cannot be decoded or that lack an ID are quarantined by
 // renaming them to <name>.corrupt in the same directory for inspection;
+//
+// There is no default directory, by design: the directory is always explicit.
+// Zero-config users should use the memory driver (sched/store/mem) instead.
 package file
 
 import (
@@ -53,7 +56,7 @@ func New(dir string) (*Store, error) {
 
 func NewWithClock(dir string, now func() time.Time) (*Store, error) {
 	if strings.TrimSpace(dir) == "" {
-		return nil, fmt.Errorf("file store: directory must not be empty")
+		return nil, fmt.Errorf("file store: directory is required (pass the directory that should hold the job files)")
 	}
 	if now == nil {
 		now = time.Now

@@ -1,4 +1,4 @@
-package store
+package mem
 
 import (
 	"context"
@@ -22,41 +22,41 @@ func cloneJob(j sched.Job) sched.Job {
 	return j
 }
 
-type MemStore struct {
+type Store struct {
 	mu   sync.RWMutex
 	jobs map[string]sched.Job
 	now  func() time.Time
 }
 
-// NewMemStore returns a MemStore that reads wall-clock time via time.Now.
-func NewMemStore() (*MemStore, error) {
-	return NewMemStoreWithClock(time.Now)
+// New returns a Store that reads wall-clock time via time.Now.
+func New() (*Store, error) {
+	return NewWithClock(time.Now)
 }
 
-// NewMemStoreWithClock returns a MemStore that reads time from the given
+// NewWithClock returns a Store that reads time from the given
 // clock function. The injected clock stays the single source of time inside
 // the store: it drives claimability checks and every LeaseUntil/UpdatedAt
 // stamp, and is the same time the store reports via Now. Use it to inject a
 // movable clock (e.g. in tests) so judgments and stamps can be driven
 // deterministically.
-func NewMemStoreWithClock(now func() time.Time) (*MemStore, error) {
+func NewWithClock(now func() time.Time) (*Store, error) {
 	if now == nil {
 		now = time.Now
 	}
 
-	return &MemStore{
+	return &Store{
 		jobs: make(map[string]sched.Job),
 		now:  now,
 	}, nil
 }
 
-var _ sched.Store = (*MemStore)(nil)
+var _ sched.Store = (*Store)(nil)
 
-func (s *MemStore) Now() time.Time {
+func (s *Store) Now() time.Time {
 	return s.now()
 }
 
-func (s *MemStore) Enqueue(ctx context.Context, job sched.Job) error {
+func (s *Store) Enqueue(ctx context.Context, job sched.Job) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -87,7 +87,7 @@ func (s *MemStore) Enqueue(ctx context.Context, job sched.Job) error {
 	return nil
 }
 
-func (s *MemStore) Get(ctx context.Context, id string) (sched.Job, error) {
+func (s *Store) Get(ctx context.Context, id string) (sched.Job, error) {
 	if err := ctx.Err(); err != nil {
 		return sched.Job{}, err
 	}
@@ -104,7 +104,7 @@ func (s *MemStore) Get(ctx context.Context, id string) (sched.Job, error) {
 	return cloneJob(j), nil
 }
 
-func (s *MemStore) ClaimDue(
+func (s *Store) ClaimDue(
 	ctx context.Context,
 	owner string,
 	lease time.Duration,
@@ -156,7 +156,7 @@ func (s *MemStore) ClaimDue(
 	return claimed, nil
 }
 
-func (s *MemStore) Complete(
+func (s *Store) Complete(
 	ctx context.Context,
 	id string,
 	owner string,
@@ -177,7 +177,7 @@ func (s *MemStore) Complete(
 	return nil
 }
 
-func (s *MemStore) Reschedule(
+func (s *Store) Reschedule(
 	ctx context.Context,
 	id string,
 	owner string,
@@ -200,7 +200,7 @@ func (s *MemStore) Reschedule(
 	return nil
 }
 
-func (s *MemStore) RenewLease(
+func (s *Store) RenewLease(
 	ctx context.Context,
 	id string,
 	owner string,
@@ -222,7 +222,7 @@ func (s *MemStore) RenewLease(
 	return nil
 }
 
-func (s *MemStore) Dead(
+func (s *Store) Dead(
 	ctx context.Context,
 	id string,
 	owner string,
@@ -244,6 +244,6 @@ func (s *MemStore) Dead(
 	return nil
 }
 
-func (s *MemStore) Close() error {
+func (s *Store) Close() error {
 	return nil
 }

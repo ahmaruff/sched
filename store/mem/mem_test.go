@@ -1,4 +1,4 @@
-package store
+package mem
 
 import (
 	"bytes"
@@ -74,11 +74,11 @@ func withState(st sched.State) jobOption {
 // 	}
 // }
 
-// deadSpyStore wraps MemStore and records explicit Dead() calls, so tests can
+// deadSpyStore wraps Store and records explicit Dead() calls, so tests can
 // prove a dead-letter transition was store-initiated (via ClaimDue) rather
 // than caller-driven.
 type deadSpyStore struct {
-	*MemStore
+	*Store
 	deadCalled bool
 }
 
@@ -89,14 +89,14 @@ func (d *deadSpyStore) Dead(
 	lastErr string,
 ) error {
 	d.deadCalled = true
-	return d.MemStore.Dead(ctx, id, owner, lastErr)
+	return d.Store.Dead(ctx, id, owner, lastErr)
 }
 
-func mustNewStore(t *testing.T) *MemStore {
+func mustNewStore(t *testing.T) *Store {
 	t.Helper()
-	s, err := NewMemStore()
+	s, err := New()
 	if err != nil {
-		t.Fatalf("NewMemStore() unexpected error: %v", err)
+		t.Fatalf("New() unexpected error: %v", err)
 	}
 	t.Cleanup(func() {
 		if err := s.Close(); err != nil {
@@ -213,7 +213,7 @@ func TestPayloadIsolation(t *testing.T) {
 func TestClaimDueDeadLettersAfterMaxAttempts(t *testing.T) {
 	ctx := context.Background()
 	mem := mustNewStore(t)
-	s := &deadSpyStore{MemStore: mem}
+	s := &deadSpyStore{Store: mem}
 
 	// Fixed fake clock: nothing expires, all times are deterministic.
 	base := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)

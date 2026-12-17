@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -40,6 +41,20 @@ func sampleJob(id string, runAt time.Time, payload []byte) sched.Job {
 		MaxAttempts: 3,
 		CreatedAt:   runAt,
 		UpdatedAt:   runAt,
+	}
+}
+
+// TestNewRequiresDirectory pins the explicit-directory contract: opening
+// without a directory is an error, and the error names the requirement.
+func TestNewRequiresDirectory(t *testing.T) {
+	for _, dir := range []string{"", "   "} {
+		_, err := file.New(dir)
+		if err == nil {
+			t.Fatalf("New(%q) = nil error, want error", dir)
+		}
+		if !strings.Contains(err.Error(), "directory is required") {
+			t.Errorf("New(%q) error = %q, want it to name the requirement", dir, err)
+		}
 	}
 }
 

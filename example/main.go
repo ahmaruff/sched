@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"github.com/ahmaruff/sched"
-	"github.com/ahmaruff/sched/store"
+	"github.com/ahmaruff/sched/store/mem"
 )
 
 type welcomePayload struct {
@@ -23,7 +23,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	memStore, err := store.NewMemStore()
+	memStore, err := mem.New()
 	if err != nil {
 		log.Fatalf("init store: %v", err)
 	}
@@ -70,12 +70,12 @@ func main() {
 		return nil
 	})
 
-	// Enqueue job yang langsung jalan dan yang di-delay.
+	// Enqueue job yang langsung jalan (Enqueue) dan yang di-delay (EnqueueIn).
 	rawWelcome, err := json.Marshal(welcomePayload{UserID: 42, Email: "budi@example.com"})
 	if err != nil {
 		log.Fatalf("marshal payload: %v", err)
 	}
-	if _, err := eng.EnqueueIn(ctx, "email.welcome", rawWelcome, 0); err != nil {
+	if _, err := eng.Enqueue(ctx, "email.welcome", rawWelcome); err != nil {
 		log.Fatalf("enqueue welcome: %v", err)
 	}
 	if _, err := eng.EnqueueIn(ctx, "email.welcome", rawWelcome, 400*time.Millisecond); err != nil {
@@ -85,7 +85,7 @@ func main() {
 		log.Fatalf("enqueue webhook: %v", err)
 	}
 	// Job dengan kind tanpa handler -> akan langsung masuk StateDead.
-	if _, err := eng.EnqueueIn(ctx, "unhandled.kind", []byte(`{}`), 0); err != nil {
+	if _, err := eng.Enqueue(ctx, "unhandled.kind", []byte(`{}`)); err != nil {
 		log.Fatalf("enqueue unhandled: %v", err)
 	}
 

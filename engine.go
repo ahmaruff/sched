@@ -79,6 +79,11 @@ func (e *Engine) Handle(kind string, fn Handler) {
 	e.handlers[kind] = fn
 }
 
+// Enqueue creates a job that is due immediately; use EnqueueIn for delayed jobs.
+func (e *Engine) Enqueue(ctx context.Context, kind string, payload []byte) (Job, error) {
+	return e.EnqueueIn(ctx, kind, payload, 0)
+}
+
 func (e *Engine) EnqueueIn(
 	ctx context.Context,
 	kind string,

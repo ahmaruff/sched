@@ -494,6 +494,44 @@ func TestEngineUnregisteredKindMarksDead(t *testing.T) {
 	}
 }
 
+// TestEngineEnqueueIsImmediatelyDue pins the immediate-enqueue contract:
+// Enqueue is EnqueueIn with delay 0 — RunAt equals the store's Now, so the
+// very first tick claims and runs the job.
+func TestEngineEnqueueIsImmediatelyDue(t *testing.T) {
+	base := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+	fs := newFakeStore(base)
+
+	e := NewEngine(fs, Config{Owner: "test-engine"})
+
+	var handlerCalls int
+	e.Handle("work", func(_ context.Context, _ Job) error {
+		handlerCalls++
+		return nil
+	})
+
+	ctx := context.Background()
+
+	job, err := e.Enqueue(ctx, "work", []byte("payload"))
+	if err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+
+	// delay 0: RunAt is the store clock's current time, already due.
+	if !job.RunAt.Equal(base) {
+		t.Errorf("enqueued RunAt = %v, want %v (fakeNow + 0)", job.RunAt, base)
+	}
+	if job.State != StatePending || job.MaxAttempts != 3 {
+		t.Errorf("enqueued job = %+v, want StatePending with default MaxAttempts", job)
+	}
+
+	if err := e.tick(ctx); err != nil {
+		t.Fatalf("tick after Enqueue: %v", err)
+	}
+	if handlerCalls != 1 {
+		t.Errorf("handler ran %d times after one tick, want 1", handlerCalls)
+	}
+}
+
 func TestEngineRunStopsOnContextCancel(t *testing.T) {
 	base := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
 	fs := newFakeStore(base)
