@@ -3,9 +3,11 @@ package sched
 import "time"
 
 // Schedule computes the next run time after a given timestamp.
-// the bool return indicates whether another run exists
+// The bool return indicates whether another run exists — a terminating
+// schedule returns false and the engine stops seeding it.
 //
-// See example-schedule for the current usage pattern.
+// Engine.Schedule advances a registered Schedule from its anchor to seed
+// recurring occurrences; see example-schedule for a runnable demo.
 type Schedule interface {
 	Next(after time.Time) (time.Time, bool)
 }
@@ -19,9 +21,8 @@ func (s intervalSchedule) Next(after time.Time) (time.Time, bool) {
 }
 
 // Every returns a Schedule that runs at fixed intervals of d.
+// Register it with Engine.Schedule to run a kind on that interval.
 // It panics if d <= 0 (like time.Tick).
-//
-// See example-schedule for the current usage pattern.
 func Every(d time.Duration) Schedule {
 	if d <= 0 {
 		panic("sched: Every: d must satisfy d > 0")
