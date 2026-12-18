@@ -1,10 +1,10 @@
 package main
 
-// This example shows how sched.Schedule (and sched.Every) are used today.
-//
-// Until the Engine consumes Schedule, recurring = self-rescheduling: a handler
-// that re-enqueues its own next occurrence using Schedule.Next against the
-// store's clock. This example is the supported way today
+// This example shows engine-side recurring jobs: eng.Schedule registers a
+// recurring kind and the engine seeds one ordinary job occurrence per grid
+// point (anchored at registration). Occurrences retry and dead-letter like
+// any other job; the schedule itself is just Every(d) — or any custom
+// Schedule whose Next computes the next run time.
 
 import (
 	"context"
@@ -19,7 +19,7 @@ import (
 
 func main() {
 	demoScheduleAPI()
-	demoLivePattern()
+	demoLiveRecurring()
 }
 
 // demoScheduleAPI shows the pure, deterministic side of the Schedule API:
@@ -35,8 +35,8 @@ func demoScheduleAPI() {
 	for i := 0; i < runs; i++ {
 		// Next computes the next run time; ok says whether another run
 		// exists at all. For Every it is always true, but a terminating
-		// Schedule (e.g. one with a fixed number of occurrences — no such
-		// type exists yet) would return ok=false and the zero time.
+		// Schedule would return ok=false and the engine would stop
+		// seeding it.
 		next, ok := s.Next(start)
 		if !ok {
 			log.Printf("run %d: schedule ended (no more runs) — this branch is unreachable for Every", i+1)
@@ -51,11 +51,11 @@ func demoScheduleAPI() {
 
 const heartbeatKind = "heartbeat"
 
-// demoLivePattern shows the supported recurring pattern today: the heartbeat
-// handler re-enqueues its own next occurrence, computed from the store's
-// clock via Every(500ms).Next(store.Now()).
-func demoLivePattern() {
-	log.Println("--- Self-rescheduling heartbeat (live, ~2s run) ---")
+// demoLiveRecurring shows the engine-side pattern: register a handler and a
+// schedule, run the engine, and each interval the engine enqueues one
+// occurrence as an ordinary job — no self-rescheduling inside the handler.
+func demoLiveRecurring() {
+	log.Println("--- eng.Schedule heartbeat (live, ~2s run) ---")
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
@@ -79,38 +79,16 @@ func demoLivePattern() {
 		RetryBackoff:  200 * time.Millisecond,
 	})
 
-	// Until the Engine consumes Schedule, recurring = self-rescheduling.
-	// The handler schedules its own next run: compute next, ok :=
-	// sched.Every(500ms).Next(now) against the store's clock, then re-enqueue
-	// the SAME kind with the SAME payload and delay = next.Sub(now).
-	// A job that dies mid-run still gets re-claimed by the store, but nobody
-	// re-enqueues a NEW occurrence
 	var beats atomic.Int64
 	eng.Handle(heartbeatKind, func(ctx context.Context, job sched.Job) error {
 		n := beats.Add(1)
-
-		// The store is the clock; capture it in the closure.
-		now := st.Now()
-		next, ok := sched.Every(500 * time.Millisecond).Next(now)
-		if !ok {
-			// Unreachable for Every (it always returns true), but this is
-			// the contract: a schedule that has ended does NOT re-enqueue.
-			log.Printf("[SCHEDULE END] beat %d: no next run; stopping the recurrence", n)
-			return nil
-		}
-
-		delay := next.Sub(now)
-		if _, err := eng.EnqueueIn(ctx, heartbeatKind, job.Payload, delay); err != nil {
-			return err
-		}
-		log.Printf("[BEAT] job=%s beat=%d next run in %v", job.ID, n, delay)
+		log.Printf("[BEAT] job=%s beat=%d (due %s)", job.ID, n, job.RunAt.Format("15:04:05.000"))
 		return nil
 	})
 
-	// One seed job; everything after it is self-rescheduled by the handler.
-	if _, err := eng.Enqueue(ctx, heartbeatKind, []byte(`{"source":"example-schedule"}`)); err != nil {
-		log.Fatalf("enqueue heartbeat: %v", err)
-	}
+	// The engine owns the recurrence: one registration, no re-enqueue in
+	// the handler. Occurrences fire on the grid t0+500ms, t0+1s, ...
+	eng.Schedule(heartbeatKind, []byte(`{"source":"example-schedule"}`), sched.Every(500*time.Millisecond))
 
 	errCh := make(chan error, 1)
 	go func() {

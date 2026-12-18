@@ -31,12 +31,12 @@ err = eng.Run(ctx) // claims and runs jobs until ctx is done
 go get github.com/ahmaruff/sched@latest
 ```
 
-Zero external dependencies — UUIDv7 IDs come from the standard library.
+Zero external dependencies
 
 **Why sched, and not X?** sched is for the space between "a goroutine and a
 channel" and "a full queueing system": you want work to survive a restart, be
 retryable, and not silently vanish — without standing up Postgres, Redis, or
-a broker. One `Store` interface, two built-in drivers, ~500 lines of core.
+a broker. One `Store` interface, two built-in drivers.
 
 ## How it works
 
@@ -89,27 +89,43 @@ drivers. These helpers are for Store implementors, not engine users.
 - There is no concurrent execution yet: one handler at a time, in claim
   order.
 
-## Recurring jobs (experimental)
+## Recurring jobs
 
-`sched.Schedule` and `sched.Every` are public but not yet consumed by the
-engine. The supported pattern today is **self-rescheduling**: the handler
-schedules its own next occurrence.
+`eng.Schedule(kind, payload, sched.Every(d))` runs `kind` on a fixed
+interval. Occurrences are ordinary jobs: they are claimed under leases,
+retried, and dead-lettered like any other job, and one occurrence failing
+does not stop the chain.
 
 ```go
 eng.Handle("heartbeat", func(ctx context.Context, j sched.Job) error {
-    now := st.Now()
-    next, ok := sched.Every(500 * time.Millisecond).Next(now)
-    if !ok {
-        return nil // schedule ended; do not re-enqueue
-    }
-    _, err := eng.EnqueueIn(ctx, "heartbeat", j.Payload, next.Sub(now))
-    return err
+    return nil // each occurrence is a normal job
 })
+
+// Occurrences fire on an absolute grid anchored at registration:
+// t0+d, t0+2d, ... where t0 is the store clock when Schedule is called.
+eng.Schedule("heartbeat", payload, sched.Every(500*time.Millisecond))
+
+err = eng.Run(ctx)
 ```
 
-A job that dies mid-run is still re-claimed by the store, but nobody
-re-enqueues a *new* occurrence — that is the known gap engine-side schedule
-support will close. See `example-schedule/` for a full runnable version.
+Semantics:
+
+- **Skip missed.** Grid points that pass while the engine is not running
+  are skipped, not replayed; a restart re-anchors the grid at
+  re-registration.
+- **Idempotent seeding.** Occurrences have deterministic IDs
+  (`sched-<kind>-<unixnano>`), so a restart or duplicate registration never
+  creates a second job for the same grid point.
+- **Independent occurrences.** An occurrence that exhausts `MaxAttempts`
+  dead-letters by itself; later grid points keep firing.
+- **Cancel.** `eng.Cancel(kind)` stops seeding; an occurrence already
+  enqueued still runs once (the store has no delete).
+- **In-memory spec.** Like handlers, the schedule spec is registered at
+  startup; the pending occurrence is what persists in the store.
+
+Custom cadences: implement `sched.Schedule` (`Next(after) (time.Time, bool)`)
+and pass it to `eng.Schedule`; a terminating schedule returns `ok=false`.
+See `example-schedule/` for a full runnable version.
 
 ## Examples
 
@@ -117,7 +133,7 @@ support will close. See `example-schedule/` for a full runnable version.
 |---|---|
 | [`example/`](example/) | Golden path with the memory driver: immediate, delayed, retrying, and unhandled jobs |
 | [`example-file/`](example-file/) | File driver with an explicit directory argument, plus persistence across a store restart |
-| [`example-schedule/`](example-schedule/) | `Schedule.Next` / `Every` — the pure API and the self-rescheduling heartbeat |
+| [`example-schedule/`](example-schedule/) | `eng.Schedule` — recurring jobs on a fixed grid, plus the pure `Schedule.Next` API |
 
 ```sh
 go run ./example
@@ -127,9 +143,7 @@ go run ./example-schedule
 
 ## Status
 
-Early stage, pre-1.0; the API is still moving — pin a version. Marked
-`EXPERIMENTAL` in the godoc: `Schedule`/`Every` (not yet wired into the
-engine).
+Early stage, pre-1.0; the API is still moving — pin a version.
 
 Known gaps, in rough order of payoff:
 
@@ -141,8 +155,8 @@ Known gaps, in rough order of payoff:
 
 ## Requirements
 
-- Go 1.27 or later (`uuid` comes from the standard library).
+- Go 1.27 or later
 
 ## License
 
-[MIT](LICENSE) © 2026 Ahmaruff
+[MIT](LICENSE) © 2026 ahmaruff

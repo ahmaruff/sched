@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 )
@@ -50,17 +51,31 @@ func (c *Config) withDefaults() Config {
 }
 
 type Engine struct {
-	store    Store
-	cfg      Config
-	mu       sync.RWMutex
-	handlers map[string]Handler
+	store     Store
+	cfg       Config
+	mu        sync.RWMutex
+	handlers  map[string]Handler
+	schedules map[string]scheduleEntry
+}
+
+// scheduleEntry is one registered recurring kind. anchor is the store clock
+// at registration: grid point n is the anchor advanced n times by the
+// Schedule. cursor is the last grid point this process seeded (zero until
+// the first seed) so each tick advances from there instead of replaying the
+// whole grid since the anchor.
+type scheduleEntry struct {
+	sched   Schedule
+	payload []byte
+	anchor  time.Time
+	cursor  time.Time
 }
 
 func NewEngine(s Store, cfg Config) *Engine {
 	return &Engine{
-		store:    s,
-		cfg:      cfg.withDefaults(),
-		handlers: make(map[string]Handler),
+		store:     s,
+		cfg:       cfg.withDefaults(),
+		handlers:  make(map[string]Handler),
+		schedules: make(map[string]scheduleEntry),
 	}
 }
 
@@ -77,6 +92,51 @@ func (e *Engine) Handle(kind string, fn Handler) {
 	defer e.mu.Unlock()
 
 	e.handlers[kind] = fn
+}
+
+// Schedule registers a recurring kind: once the engine is running, it
+// enqueues one occurrence of kind per schedule step, as an ordinary job.
+// Occurrences carry payload, are due at the schedule's grid points (anchor
+// plus the schedule's steps from the store's clock), and succeed, retry, or
+// dead-letter independently — a dead occurrence does not stop the chain.
+//
+// The occurrence ID is deterministic per grid point, so seeding is
+// idempotent: a restart or a duplicate registration re-seeds the same ID and
+// the store's duplicate rejection skips it. Missed grid points (engine not
+// running) are skipped, not replayed.
+//
+// Like Handle, the schedule spec lives in memory: after a restart the
+// process re-registers, and the grid re-anchors at that moment. Cancel
+// stops the seeding; see Cancel.
+//
+// Panics on an empty kind or a nil Schedule.
+func (e *Engine) Schedule(kind string, payload []byte, s Schedule) {
+	if kind == "" {
+		panic("sched: schedule kind must not be empty")
+	}
+
+	if s == nil {
+		panic("sched: schedule must not be nil")
+	}
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	e.schedules[kind] = scheduleEntry{
+		sched:   s,
+		payload: payload,
+		anchor:  e.store.Now(),
+	}
+}
+
+// Cancel drops the registration for kind: nothing further is seeded. An
+// occurrence already enqueued stays in the store and still runs once —
+// there is no Store.Delete. Cancelling an unregistered kind is a no-op.
+func (e *Engine) Cancel(kind string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	delete(e.schedules, kind)
 }
 
 // Enqueue creates a job that is due immediately; use EnqueueIn for delayed jobs.
@@ -134,6 +194,10 @@ func (e *Engine) Run(ctx context.Context) error {
 }
 
 func (e *Engine) tick(ctx context.Context) error {
+	if err := e.seedSchedules(ctx); err != nil {
+		return err
+	}
+
 	jobs, err := e.store.ClaimDue(ctx, e.cfg.Owner, e.cfg.LeaseDuration, e.cfg.BatchSize)
 	if err != nil {
 		return err
@@ -207,4 +271,99 @@ func storeOutcome(err error) error {
 		return nil
 	}
 	return err
+}
+
+// seedSchedules enqueues, per registered schedule, the occurrence for the
+// schedule's next grid point strictly after the store's now. The occurrence
+// ID is deterministic (occurrenceID), so a seed that already happened — in
+// this process or a previous one — collides with the stored job and is
+// skipped (ErrConflict).
+func (e *Engine) seedSchedules(ctx context.Context) error {
+	e.mu.RLock()
+	type pending struct {
+		kind string
+		ent  scheduleEntry
+	}
+	entries := make([]pending, 0, len(e.schedules))
+	for kind, ent := range e.schedules {
+		entries = append(entries, pending{kind: kind, ent: ent})
+	}
+	e.mu.RUnlock()
+
+	now := e.store.Now()
+
+	for _, p := range entries {
+		from := p.ent.cursor
+		if from.IsZero() {
+			from = p.ent.anchor
+		}
+
+		next, ok := nextGridPoint(p.ent.sched, from, now)
+		if !ok {
+			continue // schedule ended or stopped advancing
+		}
+
+		job := Job{
+			ID:          occurrenceID(p.kind, next),
+			Kind:        p.kind,
+			Payload:     p.ent.payload,
+			RunAt:       next,
+			State:       StatePending,
+			MaxAttempts: e.cfg.MaxAttempts,
+			CreatedAt:   now,
+			UpdatedAt:   now,
+		}
+
+		if err := e.store.Enqueue(ctx, job); err != nil && !errors.Is(err, ErrConflict) {
+			return err
+		}
+
+		e.mu.Lock()
+		// Only advance the cursor of the registration we read: a
+		// concurrent Cancel or re-Schedule owns the fresh entry.
+		if ent, ok := e.schedules[p.kind]; ok && ent.anchor.Equal(p.ent.anchor) {
+			ent.cursor = next
+			e.schedules[p.kind] = ent
+		}
+		e.mu.Unlock()
+	}
+
+	return nil
+}
+
+// nextGridPoint advances s from from to the first grid point strictly after
+// now. ok=false means the schedule ended or stopped advancing — a Schedule
+// whose Next does not move forward would otherwise spin forever.
+func nextGridPoint(s Schedule, from, now time.Time) (time.Time, bool) {
+	next, ok := s.Next(from)
+
+	for ok && !next.After(now) {
+		if !next.After(from) {
+			return time.Time{}, false
+		}
+		from = next
+		next, ok = s.Next(from)
+	}
+
+	return next, ok
+}
+
+// occurrenceID is the deterministic job ID of kind's occurrence at grid time
+// t: two seeds for the same grid point produce the same ID, so the store's
+// duplicate-ID rejection makes seeding idempotent. Kind characters outside
+// the file-store ID charset ([A-Za-z0-9._-]) become '_'; kinds differing
+// only in replaced characters can collide (documented edge).
+func occurrenceID(kind string, at time.Time) string {
+	var b strings.Builder
+	for _, r := range kind {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9',
+			r == '.', r == '_', r == '-':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('_')
+		}
+	}
+
+	return fmt.Sprintf("sched-%s-%d", b.String(), at.UnixNano())
 }

@@ -1,6 +1,7 @@
 package sched
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"strings"
@@ -873,5 +874,352 @@ func TestEngineIgnoresFencingError(t *testing.T) {
 	}
 	if got.State != StateRunning || got.LastError != "" {
 		t.Errorf("fenced job = (%s, lastErr %q), want untouched (running, empty lastErr)", got.State, got.LastError)
+	}
+}
+
+// ---- Engine-side recurring jobs (docs/plans/engine-recurring.md) ----
+
+func testScheduleConfig() Config {
+	return Config{
+		Owner:         "test-engine",
+		LeaseDuration: time.Minute,
+		BatchSize:     10,
+		MaxAttempts:   3,
+		RetryBackoff:  time.Minute,
+	}
+}
+
+func expectPanic(t *testing.T, name string, fn func()) {
+	t.Helper()
+	defer func() {
+		if recover() == nil {
+			t.Errorf("%s: expected panic, got none", name)
+		}
+	}()
+	fn()
+}
+
+func TestEngineSchedulePanicsOnInvalid(t *testing.T) {
+	base := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+	e := NewEngine(newFakeStore(base), testScheduleConfig())
+
+	expectPanic(t, "empty kind", func() { e.Schedule("", nil, Every(time.Hour)) })
+	expectPanic(t, "nil schedule", func() { e.Schedule("beat", nil, nil) })
+}
+
+// TestEngineScheduleFiresEachInterval pins A1: a registered schedule makes
+// the kind fire once per interval, driven entirely by ticks against the
+// store's clock.
+func TestEngineScheduleFiresEachInterval(t *testing.T) {
+	base := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+	fs := newFakeStore(base)
+	e := NewEngine(fs, testScheduleConfig())
+
+	var calls int
+	e.Handle("beat", func(_ context.Context, _ Job) error { calls++; return nil })
+	e.Schedule("beat", nil, Every(time.Hour))
+
+	ctx := context.Background()
+
+	// The first tick only seeds the first grid point; nothing runs yet.
+	if err := e.tick(ctx); err != nil {
+		t.Fatalf("seed tick: %v", err)
+	}
+	if calls != 0 {
+		t.Fatalf("handler ran %d times before the first interval, want 0", calls)
+	}
+
+	for n := 1; n <= 3; n++ {
+		fs.Advance(time.Hour)
+		if err := e.tick(ctx); err != nil {
+			t.Fatalf("tick after interval %d: %v", n, err)
+		}
+		if calls != n {
+			t.Fatalf("after interval %d: handler ran %d times, want %d", n, calls, n)
+		}
+	}
+}
+
+// TestEngineScheduleRunAtIsGridPoint pins A2: occurrence n is due at exactly
+// anchor + n*d — the grid is absolute, not "interval after the last run".
+func TestEngineScheduleRunAtIsGridPoint(t *testing.T) {
+	base := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+	fs := newFakeStore(base)
+	e := NewEngine(fs, testScheduleConfig())
+
+	e.Handle("beat", func(_ context.Context, _ Job) error { return nil })
+	e.Schedule("beat", nil, Every(time.Hour))
+
+	ctx := context.Background()
+	if err := e.tick(ctx); err != nil {
+		t.Fatalf("seed tick: %v", err)
+	}
+
+	for n := 1; n <= 2; n++ {
+		want := base.Add(time.Duration(n) * time.Hour)
+		j, err := fs.Get(ctx, occurrenceID("beat", want))
+		if err != nil {
+			t.Fatalf("Get occurrence %d: %v", n, err)
+		}
+		if !j.RunAt.Equal(want) {
+			t.Errorf("occurrence %d RunAt = %v, want %v (anchor + n*d)", n, j.RunAt, want)
+		}
+		if j.State != StatePending {
+			t.Errorf("occurrence %d state = %s, want %s", n, j.State, StatePending)
+		}
+		fs.Advance(time.Hour)
+		if err := e.tick(ctx); err != nil {
+			t.Fatalf("tick after occurrence %d: %v", n, err)
+		}
+	}
+}
+
+// TestEngineScheduleSkipsMissedGridPoints pins A3: while the engine is not
+// ticking, grid points pass unseeded; after downtime at most the one pending
+// occurrence runs and the missed points never appear — no burst.
+func TestEngineScheduleSkipsMissedGridPoints(t *testing.T) {
+	base := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+	fs := newFakeStore(base)
+	e := NewEngine(fs, testScheduleConfig())
+
+	var calls int
+	e.Handle("beat", func(_ context.Context, _ Job) error { calls++; return nil })
+	e.Schedule("beat", nil, Every(time.Hour))
+
+	ctx := context.Background()
+
+	if err := e.tick(ctx); err != nil {
+		t.Fatalf("seed tick: %v", err)
+	}
+
+	// Interval 1 runs normally (t1 pending since the seed tick).
+	fs.Advance(time.Hour)
+	if err := e.tick(ctx); err != nil {
+		t.Fatalf("tick 2: %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("handler ran %d times, want 1", calls)
+	}
+
+	// Downtime: three intervals pass with no ticks. t3 and t4 are missed;
+	// the pending t2 survives in the store.
+	fs.Advance(3 * time.Hour)
+	if err := e.tick(ctx); err != nil {
+		t.Fatalf("resume tick: %v", err)
+	}
+	if calls != 2 {
+		t.Fatalf("handler ran %d times at resume, want 2 (only pending t2; no burst)", calls)
+	}
+
+	// The missed grid points were never enqueued.
+	for _, missed := range []time.Time{base.Add(3 * time.Hour), base.Add(4 * time.Hour)} {
+		if _, err := fs.Get(ctx, occurrenceID("beat", missed)); !errors.Is(err, ErrNotFound) {
+			t.Errorf("missed grid point %v: Get err = %v, want %v", missed, err, ErrNotFound)
+		}
+	}
+
+	// The schedule continues on the grid: exactly one run next interval.
+	fs.Advance(time.Hour)
+	if err := e.tick(ctx); err != nil {
+		t.Fatalf("tick after resume: %v", err)
+	}
+	if calls != 3 {
+		t.Errorf("handler ran %d times, want 3 (one per remaining interval)", calls)
+	}
+}
+
+// TestEngineScheduleChainContinuesAfterDead pins A4: an occurrence that
+// exhausts MaxAttempts dead-letters by itself, and later grid points keep
+// being seeded — the chain does not inherit the failure.
+func TestEngineScheduleChainContinuesAfterDead(t *testing.T) {
+	base := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+	fs := newFakeStore(base)
+	cfg := testScheduleConfig()
+	cfg.MaxAttempts = 2
+	e := NewEngine(fs, cfg)
+
+	var calls int
+	e.Handle("flaky", func(_ context.Context, _ Job) error {
+		calls++
+		return errors.New("still failing")
+	})
+	e.Schedule("flaky", nil, Every(time.Hour))
+
+	ctx := context.Background()
+	t1 := base.Add(time.Hour)
+	t2 := base.Add(2 * time.Hour)
+
+	if err := e.tick(ctx); err != nil {
+		t.Fatalf("seed tick: %v", err)
+	}
+
+	// Interval 1: t1 is claimed, the handler fails, the occurrence goes
+	// into retry; the next grid point is seeded regardless.
+	fs.Advance(time.Hour)
+	if err := e.tick(ctx); err != nil {
+		t.Fatalf("tick 2: %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("handler ran %d times, want 1", calls)
+	}
+
+	// The retry exhausts MaxAttempts: t1 dead-letters by itself.
+	fs.Advance(time.Minute)
+	if err := e.tick(ctx); err != nil {
+		t.Fatalf("tick 3: %v", err)
+	}
+	if calls != 2 {
+		t.Fatalf("handler ran %d times, want 2 (retry claimed once more)", calls)
+	}
+
+	j, err := fs.Get(ctx, occurrenceID("flaky", t1))
+	if err != nil {
+		t.Fatalf("Get t1: %v", err)
+	}
+	if j.State != StateDead {
+		t.Errorf("t1 state = %s, want %s", j.State, StateDead)
+	}
+
+	// The chain continues: the next grid point is pending, unaffected.
+	j, err = fs.Get(ctx, occurrenceID("flaky", t2))
+	if err != nil {
+		t.Fatalf("Get t2: %v", err)
+	}
+	if j.State != StatePending {
+		t.Errorf("t2 state = %s, want %s (chain continues)", j.State, StatePending)
+	}
+}
+
+// TestEngineScheduleSeedIsIdempotent pins A5: re-registering the schedule on
+// a fresh engine over the same store (a restart) never duplicates an
+// occurrence — the deterministic ID collides and the duplicate seed is
+// skipped.
+func TestEngineScheduleSeedIsIdempotent(t *testing.T) {
+	base := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+	fs := newFakeStore(base)
+	cfg := testScheduleConfig()
+
+	register := func(e *Engine, calls *int) {
+		e.Handle("beat", func(_ context.Context, _ Job) error { *calls++; return nil })
+		e.Schedule("beat", nil, Every(time.Hour))
+	}
+
+	e1 := NewEngine(fs, cfg)
+	var calls1 int
+	register(e1, &calls1)
+
+	ctx := context.Background()
+	if err := e1.tick(ctx); err != nil {
+		t.Fatalf("engine 1 seed tick: %v", err)
+	}
+
+	// "Restart": a fresh engine over the same store, same registration.
+	e2 := NewEngine(fs, cfg)
+	var calls2 int
+	register(e2, &calls2)
+	if err := e2.tick(ctx); err != nil {
+		t.Fatalf("engine 2 seed tick: %v", err)
+	}
+
+	t1ID := occurrenceID("beat", base.Add(time.Hour))
+	if _, err := fs.Get(ctx, t1ID); err != nil {
+		t.Fatalf("Get t1: %v", err)
+	}
+	// Exactly one job exists per grid point: a second enqueue collides.
+	dup := Job{ID: t1ID, Kind: "beat", RunAt: base, MaxAttempts: 1}
+	if err := fs.Enqueue(ctx, dup); !errors.Is(err, ErrConflict) {
+		t.Errorf("Enqueue duplicate occurrence ID: err = %v, want %v", err, ErrConflict)
+	}
+
+	// Both engines keep ticking across the same grid points: each
+	// occurrence still runs exactly once.
+	for n := 1; n <= 2; n++ {
+		fs.Advance(time.Hour)
+		if err := e1.tick(ctx); err != nil {
+			t.Fatalf("engine 1 tick %d: %v", n, err)
+		}
+		if err := e2.tick(ctx); err != nil {
+			t.Fatalf("engine 2 tick %d: %v", n, err)
+		}
+		if total := calls1 + calls2; total != n {
+			t.Errorf("after interval %d: handler ran %d times across engines, want %d", n, total, n)
+		}
+	}
+}
+
+// TestEngineScheduleCancel pins A6: Cancel stops future seeding; an
+// occurrence already enqueued still runs its final round.
+func TestEngineScheduleCancel(t *testing.T) {
+	base := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+	fs := newFakeStore(base)
+	e := NewEngine(fs, testScheduleConfig())
+
+	var calls int
+	e.Handle("beat", func(_ context.Context, _ Job) error { calls++; return nil })
+	e.Schedule("beat", nil, Every(time.Hour))
+
+	ctx := context.Background()
+	if err := e.tick(ctx); err != nil {
+		t.Fatalf("seed tick: %v", err)
+	}
+
+	// Cancelling an unregistered kind is a no-op.
+	e.Cancel("never.registered")
+	e.Cancel("beat")
+
+	// The pending t1 still runs: there is no Store.Delete.
+	fs.Advance(time.Hour)
+	if err := e.tick(ctx); err != nil {
+		t.Fatalf("tick after cancel: %v", err)
+	}
+	if calls != 1 {
+		t.Errorf("handler ran %d times, want 1 (pending occurrence runs its final round)", calls)
+	}
+
+	// Nothing further is seeded.
+	fs.Advance(time.Hour)
+	if err := e.tick(ctx); err != nil {
+		t.Fatalf("tick 3: %v", err)
+	}
+	if calls != 1 {
+		t.Errorf("handler ran %d times after cancel, want 1", calls)
+	}
+	if _, err := fs.Get(ctx, occurrenceID("beat", base.Add(2*time.Hour))); !errors.Is(err, ErrNotFound) {
+		t.Errorf("Get post-cancel occurrence: err = %v, want %v", err, ErrNotFound)
+	}
+}
+
+// TestEngineScheduleCarriesPayload pins A7: occurrences carry the payload
+// registered with the schedule.
+func TestEngineScheduleCarriesPayload(t *testing.T) {
+	base := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+	fs := newFakeStore(base)
+	e := NewEngine(fs, testScheduleConfig())
+
+	want := []byte(`{"n":1}`)
+	var got []byte
+	ran := false
+	e.Handle("beat", func(_ context.Context, j Job) error {
+		ran = true
+		got = j.Payload
+		return nil
+	})
+	e.Schedule("beat", want, Every(time.Hour))
+
+	ctx := context.Background()
+	if err := e.tick(ctx); err != nil {
+		t.Fatalf("seed tick: %v", err)
+	}
+
+	fs.Advance(time.Hour)
+	if err := e.tick(ctx); err != nil {
+		t.Fatalf("tick: %v", err)
+	}
+
+	if !ran {
+		t.Fatal("handler did not run")
+	}
+	if !bytes.Equal(got, want) {
+		t.Errorf("payload = %q, want %q", got, want)
 	}
 }
