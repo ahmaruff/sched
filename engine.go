@@ -99,6 +99,8 @@ func (e *Engine) Handle(kind string, fn Handler) {
 // Occurrences carry payload, are due at the schedule's grid points (anchor
 // plus the schedule's steps from the store's clock), and succeed, retry, or
 // dead-letter independently — a dead occurrence does not stop the chain.
+// An occurrence is enqueued only once its grid point has arrived, at most
+// one per tick: ticks that outrun the grid never stack future occurrences.
 //
 // The occurrence ID is deterministic per grid point, so seeding is
 // idempotent: a restart or a duplicate registration re-seeds the same ID and
@@ -274,10 +276,13 @@ func storeOutcome(err error) error {
 }
 
 // seedSchedules enqueues, per registered schedule, the occurrence for the
-// schedule's next grid point strictly after the store's now. The occurrence
-// ID is deterministic (occurrenceID), so a seed that already happened — in
-// this process or a previous one — collides with the stored job and is
-// skipped (ErrConflict).
+// schedule's most recent grid point that has arrived (not after the store's
+// now), at most one per tick. A grid point in the future is never enqueued:
+// ticks that outrun the grid must not stack occurrences ahead of time (the
+// cursor would outpace wall time and the store would grow unboundedly).
+// The occurrence ID is deterministic (occurrenceID), so a seed that already
+// happened — in this process or a previous one — collides with the stored
+// job and is skipped (ErrConflict).
 func (e *Engine) seedSchedules(ctx context.Context) error {
 	e.mu.RLock()
 	type pending struct {
@@ -331,21 +336,25 @@ func (e *Engine) seedSchedules(ctx context.Context) error {
 	return nil
 }
 
-// nextGridPoint advances s from from to the first grid point strictly after
-// now. ok=false means the schedule ended or stopped advancing — a Schedule
-// whose Next does not move forward would otherwise spin forever.
+// nextGridPoint advances s from from to the most recent grid point that
+// has arrived (not after now) and is strictly after from. ok=false means no
+// grid point has arrived since from — nothing to seed this tick — or that
+// the schedule ended or stopped advancing (a Schedule whose Next does not
+// move forward would otherwise spin forever).
 func nextGridPoint(s Schedule, from, now time.Time) (time.Time, bool) {
-	next, ok := s.Next(from)
+	due, ok := s.Next(from)
+	var arrived time.Time
+	found := false
 
-	for ok && !next.After(now) {
-		if !next.After(from) {
+	for ok && !due.After(now) {
+		if !due.After(from) {
 			return time.Time{}, false
 		}
-		from = next
-		next, ok = s.Next(from)
+		arrived, found, from = due, true, due
+		due, ok = s.Next(from)
 	}
 
-	return next, ok
+	return arrived, found
 }
 
 // occurrenceID is the deterministic job ID of kind's occurrence at grid time
