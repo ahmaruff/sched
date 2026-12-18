@@ -940,8 +940,53 @@ func TestEngineScheduleFiresEachInterval(t *testing.T) {
 	}
 }
 
+// TestEngineScheduleSeedsOnlyArrivedGridPoints pins the bounded-store
+// invariant of issue #14: ticks that outrun the grid never stack future
+// occurrences — a seed happens only for a grid point whose time has come,
+// so the store stays bounded by elapsed time / grid step.
+func TestEngineScheduleSeedsOnlyArrivedGridPoints(t *testing.T) {
+	base := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+	fs := newFakeStore(base)
+	e := NewEngine(fs, testScheduleConfig())
+
+	e.Handle("beat", func(_ context.Context, _ Job) error { return nil })
+	e.Schedule("beat", nil, Every(time.Hour))
+
+	ctx := context.Background()
+
+	// Many ticks while wall time stands still (the 200ms-tick repro from
+	// issue #14): not one future occurrence may appear.
+	for i := 0; i < 50; i++ {
+		if err := e.tick(ctx); err != nil {
+			t.Fatalf("tick %d: %v", i+1, err)
+		}
+	}
+	if got := len(fs.jobs); got != 0 {
+		t.Fatalf("50 fast ticks enqueued %d jobs, want 0 (no future seeds)", got)
+	}
+
+	// The first interval arrives: the next tick seeds and runs exactly it.
+	fs.Advance(time.Hour)
+	if err := e.tick(ctx); err != nil {
+		t.Fatalf("tick after first interval: %v", err)
+	}
+	if got := len(fs.jobs); got != 1 {
+		t.Fatalf("store holds %d jobs after the first interval, want 1", got)
+	}
+	j, err := fs.Get(ctx, occurrenceID("beat", base.Add(time.Hour)))
+	if err != nil {
+		t.Fatalf("Get first occurrence: %v", err)
+	}
+	if !j.RunAt.Equal(base.Add(time.Hour)) {
+		t.Errorf("RunAt = %v, want %v (anchor + 1*d)", j.RunAt, base.Add(time.Hour))
+	}
+}
+
 // TestEngineScheduleRunAtIsGridPoint pins A2: occurrence n is due at exactly
 // anchor + n*d — the grid is absolute, not "interval after the last run".
+// Occurrences are enqueued only once their grid point has arrived (issue
+// #14), so the pre-grid tick seeds nothing and each arrival tick seeds and
+// runs exactly one occurrence.
 func TestEngineScheduleRunAtIsGridPoint(t *testing.T) {
 	base := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
 	fs := newFakeStore(base)
@@ -954,9 +999,16 @@ func TestEngineScheduleRunAtIsGridPoint(t *testing.T) {
 	if err := e.tick(ctx); err != nil {
 		t.Fatalf("seed tick: %v", err)
 	}
+	if got := len(fs.jobs); got != 0 {
+		t.Fatalf("tick before the first interval enqueued %d jobs, want 0", got)
+	}
 
 	for n := 1; n <= 2; n++ {
 		want := base.Add(time.Duration(n) * time.Hour)
+		fs.Advance(time.Hour)
+		if err := e.tick(ctx); err != nil {
+			t.Fatalf("tick after occurrence %d arrived: %v", n, err)
+		}
 		j, err := fs.Get(ctx, occurrenceID("beat", want))
 		if err != nil {
 			t.Fatalf("Get occurrence %d: %v", n, err)
@@ -964,19 +1016,15 @@ func TestEngineScheduleRunAtIsGridPoint(t *testing.T) {
 		if !j.RunAt.Equal(want) {
 			t.Errorf("occurrence %d RunAt = %v, want %v (anchor + n*d)", n, j.RunAt, want)
 		}
-		if j.State != StatePending {
-			t.Errorf("occurrence %d state = %s, want %s", n, j.State, StatePending)
-		}
-		fs.Advance(time.Hour)
-		if err := e.tick(ctx); err != nil {
-			t.Fatalf("tick after occurrence %d: %v", n, err)
+		if j.State != StateCompleted {
+			t.Errorf("occurrence %d state = %s, want %s (seeded and run on arrival)", n, j.State, StateCompleted)
 		}
 	}
 }
 
 // TestEngineScheduleSkipsMissedGridPoints pins A3: while the engine is not
-// ticking, grid points pass unseeded; after downtime at most the one pending
-// occurrence runs and the missed points never appear — no burst.
+// ticking, grid points pass unseeded; after downtime at most the most recent
+// arrived occurrence runs and the missed points never appear — no burst.
 func TestEngineScheduleSkipsMissedGridPoints(t *testing.T) {
 	base := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
 	fs := newFakeStore(base)
@@ -992,7 +1040,7 @@ func TestEngineScheduleSkipsMissedGridPoints(t *testing.T) {
 		t.Fatalf("seed tick: %v", err)
 	}
 
-	// Interval 1 runs normally (t1 pending since the seed tick).
+	// Interval 1 runs normally (t1 is seeded on arrival and runs).
 	fs.Advance(time.Hour)
 	if err := e.tick(ctx); err != nil {
 		t.Fatalf("tick 2: %v", err)
@@ -1001,18 +1049,18 @@ func TestEngineScheduleSkipsMissedGridPoints(t *testing.T) {
 		t.Fatalf("handler ran %d times, want 1", calls)
 	}
 
-	// Downtime: three intervals pass with no ticks. t3 and t4 are missed;
-	// the pending t2 survives in the store.
+	// Downtime: three intervals pass with no ticks. t2 and t3 are missed;
+	// at the resume instant t4 (14:00) has arrived and is the one seeded.
 	fs.Advance(3 * time.Hour)
 	if err := e.tick(ctx); err != nil {
 		t.Fatalf("resume tick: %v", err)
 	}
 	if calls != 2 {
-		t.Fatalf("handler ran %d times at resume, want 2 (only pending t2; no burst)", calls)
+		t.Fatalf("handler ran %d times at resume, want 2 (only the arrived t4; no burst)", calls)
 	}
 
 	// The missed grid points were never enqueued.
-	for _, missed := range []time.Time{base.Add(3 * time.Hour), base.Add(4 * time.Hour)} {
+	for _, missed := range []time.Time{base.Add(2 * time.Hour), base.Add(3 * time.Hour)} {
 		if _, err := fs.Get(ctx, occurrenceID("beat", missed)); !errors.Is(err, ErrNotFound) {
 			t.Errorf("missed grid point %v: Get err = %v, want %v", missed, err, ErrNotFound)
 		}
@@ -1080,13 +1128,19 @@ func TestEngineScheduleChainContinuesAfterDead(t *testing.T) {
 		t.Errorf("t1 state = %s, want %s", j.State, StateDead)
 	}
 
-	// The chain continues: the next grid point is pending, unaffected.
-	j, err = fs.Get(ctx, occurrenceID("flaky", t2))
-	if err != nil {
-		t.Fatalf("Get t2: %v", err)
+	// t2 is not seeded ahead of its grid point (issue #14): a dead t1 does
+	// not stop the chain, and no future occurrence was enqueued meanwhile.
+	if _, err := fs.Get(ctx, occurrenceID("flaky", t2)); !errors.Is(err, ErrNotFound) {
+		t.Errorf("Get t2 before arrival: err = %v, want %v (no future seeds)", err, ErrNotFound)
 	}
-	if j.State != StatePending {
-		t.Errorf("t2 state = %s, want %s (chain continues)", j.State, StatePending)
+
+	// The chain continues: when t2 arrives it is seeded and runs.
+	fs.Advance(time.Hour)
+	if err := e.tick(ctx); err != nil {
+		t.Fatalf("tick at t2: %v", err)
+	}
+	if calls != 3 {
+		t.Errorf("handler ran %d times at t2, want 3 (the chain continues)", calls)
 	}
 }
 
@@ -1121,19 +1175,37 @@ func TestEngineScheduleSeedIsIdempotent(t *testing.T) {
 		t.Fatalf("engine 2 seed tick: %v", err)
 	}
 
+	// No grid point has arrived yet: neither engine seeded anything (issue
+	// #14 — occurrences are enqueued only on arrival).
+	if got := len(fs.jobs); got != 0 {
+		t.Fatalf("ticks before the first interval enqueued %d jobs, want 0", got)
+	}
+
+	// The first grid point arrives: both engines seed it, and exactly one
+	// job exists per grid point — the second seed collides.
+	fs.Advance(time.Hour)
+	if err := e1.tick(ctx); err != nil {
+		t.Fatalf("engine 1 tick at t1: %v", err)
+	}
+	if err := e2.tick(ctx); err != nil {
+		t.Fatalf("engine 2 tick at t1: %v", err)
+	}
+
 	t1ID := occurrenceID("beat", base.Add(time.Hour))
 	if _, err := fs.Get(ctx, t1ID); err != nil {
 		t.Fatalf("Get t1: %v", err)
 	}
-	// Exactly one job exists per grid point: a second enqueue collides.
 	dup := Job{ID: t1ID, Kind: "beat", RunAt: base, MaxAttempts: 1}
 	if err := fs.Enqueue(ctx, dup); !errors.Is(err, ErrConflict) {
 		t.Errorf("Enqueue duplicate occurrence ID: err = %v, want %v", err, ErrConflict)
 	}
+	if total := calls1 + calls2; total != 1 {
+		t.Errorf("at t1: handler ran %d times across engines, want 1", total)
+	}
 
 	// Both engines keep ticking across the same grid points: each
 	// occurrence still runs exactly once.
-	for n := 1; n <= 2; n++ {
+	for n := 2; n <= 3; n++ {
 		fs.Advance(time.Hour)
 		if err := e1.tick(ctx); err != nil {
 			t.Fatalf("engine 1 tick %d: %v", n, err)
@@ -1147,8 +1219,11 @@ func TestEngineScheduleSeedIsIdempotent(t *testing.T) {
 	}
 }
 
-// TestEngineScheduleCancel pins A6: Cancel stops future seeding; an
-// occurrence already enqueued still runs its final round.
+// TestEngineScheduleCancel pins A6: Cancel stops future seeding. With seeds
+// landing only on their grid point's arrival (issue #14), a schedule
+// cancelled before its first interval never enqueues anything; an
+// occurrence already past seeding (retrying or running) is untouched —
+// there is no Store.Delete (covered by the chain-after-dead test).
 func TestEngineScheduleCancel(t *testing.T) {
 	base := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
 	fs := newFakeStore(base)
@@ -1162,27 +1237,33 @@ func TestEngineScheduleCancel(t *testing.T) {
 	if err := e.tick(ctx); err != nil {
 		t.Fatalf("seed tick: %v", err)
 	}
+	if got := len(fs.jobs); got != 0 {
+		t.Fatalf("tick before the first interval enqueued %d jobs, want 0", got)
+	}
 
 	// Cancelling an unregistered kind is a no-op.
 	e.Cancel("never.registered")
 	e.Cancel("beat")
 
-	// The pending t1 still runs: there is no Store.Delete.
+	// The first interval passes: nothing runs, nothing was enqueued.
 	fs.Advance(time.Hour)
 	if err := e.tick(ctx); err != nil {
 		t.Fatalf("tick after cancel: %v", err)
 	}
-	if calls != 1 {
-		t.Errorf("handler ran %d times, want 1 (pending occurrence runs its final round)", calls)
+	if calls != 0 {
+		t.Errorf("handler ran %d times after cancel, want 0", calls)
+	}
+	if _, err := fs.Get(ctx, occurrenceID("beat", base.Add(time.Hour))); !errors.Is(err, ErrNotFound) {
+		t.Errorf("Get cancelled occurrence: err = %v, want %v", err, ErrNotFound)
 	}
 
-	// Nothing further is seeded.
+	// Nothing further is seeded either.
 	fs.Advance(time.Hour)
 	if err := e.tick(ctx); err != nil {
 		t.Fatalf("tick 3: %v", err)
 	}
-	if calls != 1 {
-		t.Errorf("handler ran %d times after cancel, want 1", calls)
+	if calls != 0 {
+		t.Errorf("handler ran %d times after cancel, want 0", calls)
 	}
 	if _, err := fs.Get(ctx, occurrenceID("beat", base.Add(2*time.Hour))); !errors.Is(err, ErrNotFound) {
 		t.Errorf("Get post-cancel occurrence: err = %v, want %v", err, ErrNotFound)
